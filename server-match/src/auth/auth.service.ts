@@ -26,6 +26,7 @@ import { SessionSecurityService } from '../session/session-security.service';
 import { SessionService } from '../session/session.service';
 import type { SessionTransaction } from '../session/session.service';
 import { SanctionService } from '../sanction/sanction.service';
+import { RATE_LIMIT_RELAXED_FACTOR, rateLimitRelaxed } from '../ratelimiter.guard';
 import {
     claimVerificationCode,
     commitVerificationCodeClaim,
@@ -266,7 +267,9 @@ export class AuthService {
         const ipKey = this.sessionSecurity.hmacIp(ip);
         const rateKey = this.keys.operation(`guest-auth-rate:${ipKey}`);
         const count = await this.redisService.incrementWithTtl(rateKey, 60);
-        if (count > GUEST_AUTH_RATE_LIMIT_PER_MINUTE) {
+        // 다른 한도와 같이 검증 스택에서만 넓어진다(prod에서는 RATE_LIMIT_RELAXED를 켠 채 뜨지 못한다).
+        const limit = GUEST_AUTH_RATE_LIMIT_PER_MINUTE * (rateLimitRelaxed() ? RATE_LIMIT_RELAXED_FACTOR : 1);
+        if (count > limit) {
             throw new HttpException({
                 code: 'GUEST_AUTH_RATE_LIMITED',
                 retryAfterMs: Math.max(0, await this.redisService.ttlMilliseconds(rateKey)),

@@ -4,6 +4,19 @@ import { T, button, createRoom, deleteAccount, gotoHome, joinRoom, seatedPlayers
 // 1920×1080 설계 캔버스를 그대로 담는다. 작게 잡으면 전체가 축소돼 클릭 좌표가 흔들린다.
 test.use({ viewport: { width: 1920, height: 1080 } });
 
+/**
+ * 대기 방 목록이 빌 때까지 기다린다. 앞 흐름이 남긴 방(끊긴 자리는 유예 시간 동안 남는다)이 있으면
+ * 방 수와 페이지 위치가 실행 속도에 따라 달라진다. 화면이 빈 칸을 그리는 것만으로는 조회가 끝났는지
+ * 알 수 없어서 서버 응답의 total을 읽는다.
+ */
+async function waitForEmptyDirectory(page: Page): Promise<void> {
+    await expect.poll(async () => {
+        const listed = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/rooms' && response.ok());
+        await page.goto('/rooms');
+        return ((await (await listed).json()) as { total: number }).total;
+    }, { timeout: 90_000, intervals: [1_000, 2_000, 5_000] }).toBe(0);
+}
+
 test.describe('방 만들기 · 목록 · 코드 참가', () => {
     test('공개 방을 만들면 목록에 뜨고 코드로 들어올 수 있다', async ({ page, browser }) => {
         const host = await signUpAndLogIn(page, 'room');
@@ -31,7 +44,9 @@ test.describe('방 만들기 · 목록 · 코드 참가', () => {
         await deleteAccount(page, host);
     });
 
-    test('비공개 방은 목록에 안 뜨고 비밀번호가 있어야 들어온다', async ({ page, browser }) => {
+    // BASE.md §5.1: 비공개 방도 목록에 나온다. 목록에는 "비밀번호 있음"만 나간다.
+    test('비공개 방은 목록에 잠금으로 표시되고 비밀번호가 있어야 들어온다', async ({ page, browser }) => {
+        await waitForEmptyDirectory(page);
         const host = await signUpAndLogIn(page, 'private');
         const roomName = `E2E-P-${Date.now().toString(36)}`;
         const code = await createRoom(page, roomName, '4821');
@@ -39,8 +54,14 @@ test.describe('방 만들기 · 목록 · 코드 참가', () => {
         const guest = await browser.newContext();
         const guestPage = await guest.newPage();
         await gotoHome(guestPage);
+        const listed = guestPage.waitForResponse((response) => new URL(response.url()).pathname === '/api/rooms'
+            && response.ok());
         await guestPage.goto('/rooms');
-        await expect(guestPage.getByText(roomName)).toHaveCount(0);
+        const directory = await (await listed).text();
+        expect(directory, '목록 응답에 비밀번호가 실리면 안 된다').not.toContain('4821');
+        const card = guestPage.locator('.room-grid .room-card', { hasText: roomName });
+        await expect(card).toBeVisible({ timeout: 20_000 });
+        await expect(card).toHaveAccessibleName(new RegExp(T.rooms.private));
 
         // 틀린 비밀번호는 막혀야 한다.
         await guestPage.goto('/rooms/join?pw=true');
@@ -86,6 +107,7 @@ test.describe('방 만들기 · 목록 · 코드 참가', () => {
     test('공개 방 목록은 한 페이지에 정확히 6개씩 보여 준다', async ({ page, browser }) => {
         test.setTimeout(180_000);
         await gotoHome(page);
+        await waitForEmptyDirectory(page);
         const roomsContext = await browser.newContext({
             baseURL: new URL(page.url()).origin,
             viewport: { width: 640, height: 480 },
