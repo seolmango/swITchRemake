@@ -128,7 +128,12 @@ function build(values) {
     const audit = docker(['run', '--rm', '--network', 'bridge', '--entrypoint', 'node', values.AUDIT_BACKEND_IMAGE, 'scripts/verify/dependencies.cjs'], { allowFailure: true, quiet: true, timeoutMs: 120_000 });
     mkdirSync(evidence, { recursive: true });
     writeFileSync(resolve(evidence, 'dependencies.json'), sanitize(audit.stdout));
-    if (audit.status !== 0) { process.stdout.write(sanitize(audit.stdout)); throw new Error('Production dependency audit rejected this build or advisory query failed'); }
+    if (audit.status !== 0) {
+        process.stdout.write(sanitize(audit.stdout));
+        // dependencies.cjs가 1(취약점)과 2(조회 실패)를 가른다. 패키지 이름은 위 stderr에 찍혀 있다.
+        throw new Error(audit.status === 1 ? 'Production dependencies have high/critical advisories (packages listed above); update them'
+            : `Production dependency advisory query did not complete (exit ${audit.status}); no verdict on the dependencies`);
+    }
     docker(['build', '-f', 'deploy/verify/Dockerfile.web', '--build-arg', `AUDIT_BACKEND_IMAGE=${values.AUDIT_BACKEND_IMAGE}`, '-t', values.AUDIT_WEB_IMAGE, '.']);
     docker(['build', '-f', 'deploy/verify/Dockerfile.runner', '--build-arg', `AUDIT_BACKEND_IMAGE=${values.AUDIT_BACKEND_IMAGE}`, '-t', values.AUDIT_RUNNER_IMAGE, '.']);
 }

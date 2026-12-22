@@ -24,7 +24,7 @@
     "gateway:build": "npm run build -w server-gateway",
     "supervisor:build": "npm run build -w server-supervisor",
     "cluster:start": "node scripts/start-cluster.cjs",
-    "test": "node scripts/run-workspaces.cjs test shared server-game server-gateway server-supervisor server-match client && node --test scripts/env/env.test.cjs scripts/verify/environment.test.cjs scripts/verify/replay-keys.test.cjs scripts/verify/bots.test.cjs",
+    "test": "node scripts/run-workspaces.cjs test shared server-game server-gateway server-supervisor server-match client && node --test scripts/env/env.test.cjs scripts/verify/environment.test.cjs scripts/verify/replay-keys.test.cjs scripts/verify/bots.test.cjs scripts/verify/dependencies.test.cjs",
     "typecheck": "node scripts/run-workspaces.cjs typecheck shared server-game server-gateway server-supervisor server-match client",
     "lint": "npm run lint -w client",
     "check": "npm run typecheck && npm run lint && npm test",
@@ -60,7 +60,7 @@
     "ioredis": "^5.11.1"
   },
   "overrides": {
-    "fastify": "5.12.5"
+    "fastify": "5.12.10"
   },
   "packageManager": "npm@11.21.0"
 }
