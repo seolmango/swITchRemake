@@ -586,3 +586,79 @@ test('명단에 없는 world 액터의 신호는 버려지지 않고 방 범위�
 
     assert.equal(signals[0]?.userId, 'room:room-7#5');
 });
+
+function threePlayerSession(options: { buffered?: () => number; recorder?: ReplayRecorder } = {}) {
+    let playing = true;
+    const sent: ArrayBuffer[] = [];
+    const finished: number[][] = [];
+    const roster = [1, 2, 3].map((playerId) => ({ playerId, nickname: `P${playerId}` }));
+    const room = {
+        id: 'room',
+        participants: () => [1, 2, 3].map((playerId) => ({ playerId, userId: playerId, nickname: `P${playerId}`, guest: false, colorIndex: playerId - 1 })),
+        resolvedInputs: () => [],
+        sendSkillRejected: () => undefined,
+        markEliminated: () => true,
+        broadcastTagged: () => undefined,
+        broadcastBlinked: () => undefined,
+        broadcastSkillArea: () => undefined,
+        finishGame: (winners: number[]) => { playing = false; finished.push([...winners]); return true; },
+        snapshotTargets: () => playing ? [{
+            playerId: 1,
+            access: 'filtered' as const,
+            connection: { bufferedBytes: options.buffered ?? (() => 0), sendBinary: (payload: ArrayBuffer) => sent.push(payload) },
+        }] : [],
+    } as unknown as Room;
+    const world = makeWorld(mapFromRows([
+        '############', '#..........#', '#..........#', '#..........#', '############',
+    ]), [makePlayer(1, 1, 1, { isTagger: true }), makePlayer(2, 5, 1), makePlayer(3, 9, 3)]);
+    const session = new GameSession({
+        room, world, roster, matchId: 'match', mode: RoomMode.Match, violationSink: () => undefined,
+        ...(options.recorder === undefined ? {} : { recorder: options.recorder }),
+        meta: { serverId: 'game', buildId: 'test', mapId: 'test', mapBundleHash: 'hash' },
+        onFinished: () => undefined,
+    });
+    return { session, sent, finished, world };
+}
+
+test('밀린 연결의 full 스냅샷 요청은 실제로 보낼 때까지 남는다', () => {
+    let buffered = NETWORK.SOCKET_BUFFER_SOFT_LIMIT_BYTES;
+    const { session, sent } = threePlayerSession({ buffered: () => buffered });
+    for (let i = 0; i < 4; i += 1) session.publish(session.step()!);
+    assert.equal(sent.length, 0);
+    buffered = 0;
+    session.publish(session.step()!);
+    const first = decodeSnapshot(sent[0]!);
+    assert.equal(first.full, true);
+    assert.ok(first.map);
+    assert.ok(first.roster);
+});
+
+test('경기를 끝낸 마지막 프레임은 방이 PLAYING일 때 한 번만 보내고 기록한다', () => {
+    for (const path of ['step', 'disconnect'] as const) {
+        const written: number[] = [];
+        const { session, sent, finished, world } = threePlayerSession({ recorder: {
+            begin: () => undefined, writeFrame: (tick) => { written.push(tick); }, writeVisibility: () => undefined,
+            writeEvent: () => undefined, finish: async () => null, abort: () => undefined,
+        } });
+        const before = session.step()!;
+        session.publish(before);
+        sent.length = 0;
+        written.length = 0;
+        if (path === 'step') {
+            world.players[2]!.alive = false;
+            const frame = session.step()!;
+            session.publish(frame);
+        } else {
+            session.eliminateDisconnected(3);
+        }
+        assert.equal(finished.length, 1, path);
+        assert.equal(sent.length, 1, path);
+        assert.equal(written.length, 1, path);
+    }
+});
+
+test('시작부터 여럿이 없으면 한꺼번에 탈락시켜 빈자리가 승리자가 되지 않는다', () => {
+    const { session, finished } = threePlayerSession();
+    session.eliminateDisconnected(2, 3);
+    assert.deepEqual(finished, [[1]]);
+});

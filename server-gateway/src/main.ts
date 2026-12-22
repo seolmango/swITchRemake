@@ -14,9 +14,9 @@
  */
 
 import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http';
-import { connect, type Socket } from 'node:net';
+import { connect, isIP, type Socket } from 'node:net';
 import Redis from 'ioredis';
-import { makeKeys } from 'shared';
+import { makeKeys, resolveForwardedClientIp } from 'shared';
 import { IpRateLimiter } from './ip-rate-limit';
 import { RegistryView } from './registry-view';
 import {
@@ -45,12 +45,15 @@ export interface GatewayProxyLimits {
     readonly connectTimeoutMs: number;
     readonly responseTimeoutMs: number;
     readonly replayRequestsPerMinute: number;
+    /** `X-Forwarded-For`를 믿을 앞단 프록시. 비어 있으면 직접 본 홉을 센다. */
+    readonly trustedProxies?: readonly string[];
 }
 
 const DEFAULT_PROXY_LIMITS: GatewayProxyLimits = {
     connectTimeoutMs: UPSTREAM_CONNECT_TIMEOUT_MS,
     responseTimeoutMs: UPSTREAM_RESPONSE_TIMEOUT_MS,
     replayRequestsPerMinute: REPLAY_REQUESTS_PER_MINUTE,
+    trustedProxies: env('GATEWAY_TRUSTED_PROXIES', '').split(',').map((rule) => rule.trim()).filter(Boolean),
 };
 
 type RegistrySource = Pick<RegistryView, 'servers'> & Partial<Pick<RegistryView, 'ensureServer'>>;
@@ -168,9 +171,11 @@ export function handleRequest(
         return;
     }
     if (targetPath.startsWith('/replays/')) {
-        // forwarded 헤더는 여기서 신뢰하지 않는다. 신뢰 프록시 판정 없이 쓰면 공격자가 매 요청마다
-        // IP를 바꿔 limiter를 피한다. 직접 본 홉 단위 제한은 보수적이지만 위조할 수 없다.
-        const ip = req.socket.remoteAddress ?? 'unknown';
+        // 신뢰 목록에 있는 홉이 붙었을 때만 forwarded 헤더를 읽는다. 아무 헤더나 믿으면 공격자가 매 요청마다
+        // IP를 바꿔 limiter를 피하고, 아예 안 읽으면 리버스 프록시 뒤에서 한도 하나를 모두가 나눠 쓴다.
+        const ip = resolveForwardedClientIp(
+            req.socket.remoteAddress, req.headers['x-forwarded-for'], limits.trustedProxies ?? [], isIP,
+        );
         if (!replayLimiter.allow(ip, limits.replayRequestsPerMinute, 60_000)) {
             res.writeHead(429, { 'content-type': 'text/plain; charset=utf-8' });
             res.end('too many requests');

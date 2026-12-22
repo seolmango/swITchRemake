@@ -726,3 +726,26 @@ test('adoption preserves an ambiguous committed roster and resumes after the dea
     assert.equal(h.rooms.get('room-import')!.canReserveResume(1), null, 'grace starts on activation');
     assert.equal(h.redis.acknowledged.includes('atomic-1'), true);
 });
+
+test('막혔다 돌아온 빈 읽기 뒤에는 쉬지 않고, 바로 돌아오는 읽기에는 hot loop를 돌지 않는다', async () => {
+    const count = async (blockMs: number): Promise<number> => {
+        const context = harness();
+        let reads = 0;
+        context.redis.xReadGroup = async () => {
+            reads += 1;
+            if (blockMs > 0) await new Promise((resolve) => setTimeout(resolve, blockMs));
+            return [];
+        };
+        const consumer = new CommandConsumer({
+            redis: context.redis, keys: context.keys, serverId: 'game-1', wsPath: '/game/game-1', consumerId: 'loop',
+            rooms: context.rooms, tickets: context.tickets, registry: context.registry,
+            isDraining: () => false, beginDrain: () => undefined, readBlockMs: 40,
+        });
+        await consumer.start();
+        await new Promise((resolve) => setTimeout(resolve, 700));
+        await consumer.stop();
+        return reads;
+    };
+    assert.ok(await count(40) >= 8, '읽기 사이에 backoff가 끼면 700ms에 몇 번 못 읽는다');
+    assert.ok(await count(0) <= 8, '바로 돌아오는 읽기는 backoff로 늦춰야 한다');
+});

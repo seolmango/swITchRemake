@@ -179,6 +179,7 @@ const GROUPS = [
             { key: 'GATEWAY_UPSTREAM_CONNECT_TIMEOUT_MS', services: ['gateway'], default: '3000', desc: '인게임 서버 연결 제한 시간(ms).', rule: positiveInt, advanced: true },
             { key: 'GATEWAY_UPSTREAM_RESPONSE_TIMEOUT_MS', services: ['gateway'], default: '10000', desc: '인게임 서버 응답 제한 시간(ms).', rule: positiveInt, advanced: true },
             { key: 'GATEWAY_REPLAY_REQUESTS_PER_MINUTE', services: ['gateway'], default: '30', desc: 'IP당 분당 리플레이 다운로드 요청 수.', rule: positiveInt, advanced: true },
+            { key: 'GATEWAY_TRUSTED_PROXIES', services: ['gateway'], desc: '리플레이 다운로드 제한에서 X-Forwarded-For를 믿을 앞단 프록시 주소(쉼표, CIDR 가능). 비우면 직접 붙은 프록시 하나를 모두가 나눠 쓴다. Docker 배포는 compose가 채운다.', advanced: true },
         ],
     },
     {

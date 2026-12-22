@@ -2,6 +2,7 @@ import { SnapshotEmojiTracker } from './SnapshotEmojiTracker.ts';
 import { toContentDelta } from '../../components/layout/forcedLandscape.ts';
 import Phaser from 'phaser';
 import { MapLayer } from './MapLayer.ts';
+import type { SmokeSchedule } from './smokeSchedule.ts';
 import { PlayerSprite, type PlayerVisualState } from './PlayerSprite.ts';
 import { BlinkFxLayer } from './BlinkFxLayer.ts';
 import { SwitchFxLayer } from './SwitchFxLayer.ts';
@@ -493,6 +494,10 @@ export class WorldScene extends Phaser.Scene {
         this.mapLayer.setTiles(changes);
     }
 
+    setSmokeSchedule(schedule: SmokeSchedule | null): void {
+        this.mapLayer.setSmokeSchedule(schedule);
+    }
+
     setFloorVariant(variant: FloorVariant): void {
         this.mapLayer.setFloorVariant(variant);
     }
@@ -620,12 +625,9 @@ export class WorldScene extends Phaser.Scene {
      * entirely mean "unchanged" and are left alone.
      */
     applySnapshot(snapshot: Snapshot, simulationHz?: number): void {
-        if (simulationHz !== undefined && Number.isFinite(simulationHz) && simulationHz > 0
-            && simulationHz !== this.simulationHz) {
+        if (simulationHz !== undefined && Number.isFinite(simulationHz) && simulationHz > 0) {
+            // 리플레이 배속이 바꾸는 것은 시계의 속도뿐이다. 버퍼는 tick 기준이라 그대로 이어 쓴다.
             this.simulationHz = simulationHz;
-            this.entityPositionBuffers = new Map();
-            this.latestSnapshotTick = null;
-            this.renderTick = null;
         }
         if (this.latestSnapshotTick !== null && snapshot.tick < this.latestSnapshotTick) {
             // A lower tick means a new authoritative timeline (for example, a new match in this scene).
@@ -653,6 +655,7 @@ export class WorldScene extends Phaser.Scene {
             }
         }
 
+        this.mapLayer?.setTick(snapshot.tick);
         if (snapshot.regions) {
             for (const r of snapshot.regions) this.mapLayer.setRegionRemainingAt(r.x, r.y, r.remaining);
         }
@@ -724,12 +727,14 @@ export class WorldScene extends Phaser.Scene {
 
     private updateInterpolatedPositions(deltaMs: number): void {
         if (this.simulationHz === null || this.latestSnapshotTick === null) return;
-        this.renderTick = advanceRenderTick(
+        // 최신 스냅샷을 앞지르지 않는다. 앞질러 두면 스냅샷이 멎거나 느릴 때 0.5초마다 시계가 되감겨
+        // 화면이 뒤로 튄다.
+        this.renderTick = Math.min(this.latestSnapshotTick, advanceRenderTick(
             this.renderTick,
             this.latestSnapshotTick,
             deltaMs,
             this.simulationHz,
-        );
+        ));
         for (const [id, samples] of this.entityPositionBuffers) {
             const position = interpolateEntityPosition(samples, this.renderTick);
             const state = this.players.get(id)?.state;

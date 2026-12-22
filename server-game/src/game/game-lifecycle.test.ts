@@ -14,7 +14,7 @@ import {
 } from 'shared';
 import { EMOJI_DISPLAY_MS } from '../config/gameplay';
 import type { ServerMapBundle } from '../maps/map-loader';
-import type { ReplayRecorder } from '../replay/recorder';
+import { NullReplayRecorder, type ReplayRecorder } from '../replay/recorder';
 import type { Room, RoomStartSnapshot } from '../rooms/room';
 import { msToTicks } from '../simulation/effects';
 import { Scheduler } from '../simulation/scheduler';
@@ -350,4 +350,43 @@ test('경기 시작 rules snapshot의 최대 tick을 세션이 끝까지 사용�
     assert.deepEqual(announcedWinners, [1, 2, 3]);
     assert.deepEqual(result.winnerPlayerIds, [1, 2, 3]);
     assert.equal(result.durationTicks, 2);
+});
+
+test('훈련장은 리플레이를 기록하지 않는다', () => {
+    let created = 0;
+    const lifecycle = new GameLifecycle({
+        bundle, serverId: 'game', buildId: 'test', scheduler: new Scheduler(),
+        lookupRoom: () => fakeRoom(), violationSink: () => undefined, makeSeed: () => 1,
+        replayRecorderFactory: () => { created += 1; return new NullReplayRecorder(); },
+    });
+    lifecycle.startGame({
+        roomId: 'room', matchId: 'training', mapId: 'map', mode: RoomMode.Training,
+        players: [{ playerId: 1 }], rules: {},
+    });
+    assert.equal(created, 0);
+});
+
+test('settled는 리플레이 저장이 끝나 결과가 넘어갈 때까지 기다린다', async () => {
+    let release!: () => void;
+    const saving = new Promise<null>((resolve) => { release = () => resolve(null); });
+    const results: MatchResultMessage[] = [];
+    const lifecycle = new GameLifecycle({
+        bundle, serverId: 'game', buildId: 'test', scheduler: new Scheduler(),
+        lookupRoom: () => fakeRoom(), violationSink: () => undefined, makeSeed: () => 1,
+        replayRecorderFactory: () => Object.assign(new NullReplayRecorder(), { finish: () => saving }),
+        onMatchFinished: (_session, result) => { results.push(result); },
+    });
+    lifecycle.startGame({
+        roomId: 'room', matchId: 'match', mapId: 'map', mode: RoomMode.Match,
+        players: [{ playerId: 1 }, { playerId: 2 }, { playerId: 3 }], rules: {},
+    });
+    lifecycle.participantDisconnected('room', 2, 3);
+    lifecycle.stopRoom('room');
+    let settled = false;
+    const waiting = lifecycle.settled().then(() => { settled = true; });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(settled, false);
+    release();
+    await waiting;
+    assert.equal(results.length, 1);
 });

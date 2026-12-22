@@ -1,32 +1,15 @@
-import Phaser from 'phaser';
+import type Phaser from 'phaser';
 import { TilePhysics, type FloorVariant, type MapView, type RegionInfo, type StormRect, type Theme } from '../types.ts';
-import { CONCEAL, FLOOR, GRASS, MOTION_PRESETS, QUALITY_PRESETS, SCALE, SMOKE, STORM, TILE_SIZE, WALL, WORLD_MARGIN_TILES, type RenderOptions } from '../constants.ts';
+import { CONCEAL, FLOOR, GRASS, MOTION_PRESETS, QUALITY_PRESETS, SCALE, STORM, TILE_SIZE, WALL, WORLD_MARGIN_TILES, type RenderOptions } from '../constants.ts';
 import { Palette } from '../palette.ts';
 import { traceQuadraticCurve } from './shapes.ts';
 import { buildRegions, collectTiles } from './regions.ts';
-import { traceOrthogonalRoundedLoop, traceRegionOutlines } from './regionOutline.ts';
+import { fillRoundedTiles, traceOrthogonalRoundedLoop, traceRegionOutlines } from './regionOutline.ts';
 import { DEPTH } from './depth.ts';
+import { groupByAlpha, SmokeLayer, type ViewBounds } from './SmokeLayer.ts';
+import type { SmokeSchedule } from './smokeSchedule.ts';
 
-interface SmokeRegionRuntime extends RegionInfo {
-    /** 1 = fully present, 0 = fully dissipated. Set by the caller (setRegionRemaining) — no owned timer here. */
-    remaining: number;
-    /** Outer-boundary loop(s) in world px, computed once from `tiles` — the shape never changes between frames. */
-    outlineLoopsPx: readonly (readonly (readonly [number, number])[])[];
-    /** World-px bounding box, computed once from `tiles` — lets per-frame redraw skip whole off-screen regions cheaply. */
-    minX: number;
-    minY: number;
-    maxX: number;
-    maxY: number;
-}
-
-/** Camera worldView (+ cull margin), in world px — lets per-frame redraws skip generating geometry for
- * anything the camera can't currently see. */
-export interface ViewBounds {
-    minX: number;
-    minY: number;
-    maxX: number;
-    maxY: number;
-}
+export type { ViewBounds };
 
 const rectsIntersect = (ax: number, ay: number, aRight: number, aBottom: number, v: ViewBounds): boolean =>
     aRight >= v.minX && ax <= v.maxX && aBottom >= v.minY && ay <= v.maxY;
@@ -47,7 +30,7 @@ function intersectRect(x: number, y: number, w: number, h: number, view: ViewBou
 export class MapLayer {
     private map: MapView | null = null;
     private bushTiles: [number, number][] = [];
-    private smokeRegions: Map<string, SmokeRegionRuntime> = new Map();
+    private bushSet = new Set<string>();
     /** "x,y" of every gas tile → its region id. Lets the wire format address a region by any one of its
      * tiles instead of shipping a string id the server would have to derive the same way. */
     private tileToRegionId = new Map<string, string>();
@@ -57,10 +40,12 @@ export class MapLayer {
     /** Per-tile opacity overrides for concealment tiles, keyed "x,y". Absent = fully opaque. The caller
      * (server) owns this entirely — the renderer never derives it from anyone's position. See `setTileAlphas`. */
     private tileAlphas = new Map<string, number>();
-    /** Set when `tileAlphas` actually changed, so `update` can bypass the grass/smoke redraw throttle. */
+    /** Set when `tileAlphas` actually changed; consumed by the next `update`. */
     private concealDirty = false;
+    /** Grass is re-emitted only when its inputs change; this covers everything except the culled tile range. */
+    private grassDirty = true;
+    private grassRange = '';
 
-    private frameCounter = 0;
     /** 유저 설정에서 내려온 렌더 옵션. 매 프레임 읽히므로 참조만 갈아끼운다. */
     private options: RenderOptions = {
         motion: MOTION_PRESETS.standard,
@@ -73,7 +58,7 @@ export class MapLayer {
     private readonly stormFillGfx: Phaser.GameObjects.Graphics;
     private readonly stormBorderGfx: Phaser.GameObjects.Graphics;
     private readonly grassGfx: Phaser.GameObjects.Graphics;
-    private readonly smokeGfx: Phaser.GameObjects.Graphics;
+    private readonly smoke: SmokeLayer;
 
     constructor(scene: Phaser.Scene, theme: Theme) {
         this.theme = theme;
@@ -81,7 +66,7 @@ export class MapLayer {
         this.stormFillGfx = scene.add.graphics().setDepth(DEPTH.stormFill);
         this.stormBorderGfx = scene.add.graphics().setDepth(DEPTH.stormBorder);
         this.grassGfx = scene.add.graphics().setDepth(DEPTH.grass);
-        this.smokeGfx = scene.add.graphics().setDepth(DEPTH.smoke);
+        this.smoke = new SmokeLayer(scene, theme);
     }
 
     get worldWidth(): number {
@@ -96,31 +81,43 @@ export class MapLayer {
         return WORLD_MARGIN_TILES * TILE_SIZE;
     }
 
+    /**
+     * Loads a map. When the dimensions match the current one (tile changes, replay keyframes) only the
+     * layers whose tiles actually differ are rebuilt.
+     */
     load(map: MapView): void {
-        this.map = map;
-        this.bushTiles = collectTiles(map, TilePhysics.Bush);
-        const freshRegions = buildRegions(map, TilePhysics.Gas);
-        const nextRegions = new Map<string, SmokeRegionRuntime>();
-        for (const region of freshRegions) {
-            const prev = this.smokeRegions.get(region.id);
-            const outlineLoopsPx = traceRegionOutlines(region.tiles).map((loop) => loop.map(([x, y]) => [x * TILE_SIZE, y * TILE_SIZE] as const));
-            let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-            for (const [cx, cy] of region.tiles) {
-                minX = Math.min(minX, cx * TILE_SIZE);
-                minY = Math.min(minY, cy * TILE_SIZE);
-                maxX = Math.max(maxX, (cx + 1) * TILE_SIZE);
-                maxY = Math.max(maxY, (cy + 1) * TILE_SIZE);
+        const prev = this.map;
+        const next: MapView = { ...map, tiles: map.tiles.map((row) => row.slice()) };
+        this.map = next;
+
+        const changed = new Set<TilePhysics>();
+        const resized = !prev || prev.cols !== next.cols || prev.rows !== next.rows;
+        if (!resized) {
+            for (let y = 0; y < next.rows; y++) {
+                for (let x = 0; x < next.cols; x++) {
+                    const before = prev.tiles[y]?.[x], after = next.tiles[y]?.[x];
+                    if (before === after) continue;
+                    if (before !== undefined) changed.add(before);
+                    if (after !== undefined) changed.add(after);
+                }
             }
-            nextRegions.set(region.id, { ...region, remaining: prev?.remaining ?? 1, outlineLoopsPx, minX, minY, maxX, maxY });
-        }
-        this.smokeRegions = nextRegions;
-
-        this.tileToRegionId = new Map();
-        for (const region of nextRegions.values()) {
-            for (const [cx, cy] of region.tiles) this.tileToRegionId.set(`${cx},${cy}`, region.id);
         }
 
-        this.redrawStatic();
+        if (resized || changed.has(TilePhysics.Bush)) {
+            this.bushTiles = collectTiles(next, TilePhysics.Bush);
+            this.bushSet = new Set(this.bushTiles.map(([x, y]) => `${x},${y}`));
+            this.grassDirty = true;
+        }
+        if (resized || changed.has(TilePhysics.Gas)) {
+            const regions = buildRegions(next, TilePhysics.Gas);
+            this.tileToRegionId = new Map();
+            for (const region of regions) {
+                for (const [cx, cy] of region.tiles) this.tileToRegionId.set(`${cx},${cy}`, region.id);
+            }
+            this.smoke.setRegions(regions, this.alphaAt);
+        }
+        // The static layer is floor, grid and walls only.
+        if (resized || changed.has(TilePhysics.Wall)) this.redrawStatic();
     }
 
     /** Applies one tile change (e.g. the storm destroying a single wall/gas tile). Convenience wrapper over `setTiles`. */
@@ -130,10 +127,7 @@ export class MapLayer {
 
     /**
      * Applies a batch of tile changes as one rebuild. Real timelines can move dozens of tiles in a
-     * single tick near the shrinking boundary (BattleField's tick 2048 touches 62 at once) — batching
-     * keeps that one rebuild instead of one per tile. Still a full static-layer rebuild under the hood;
-     * if whole-map rebuilds ever show up in profiling, swap the static bake for a RenderTexture and
-     * stamp only the changed tiles instead.
+     * single tick near the shrinking boundary (BattleField's tick 2048 touches 62 at once).
      */
     setTiles(changes: readonly { x: number; y: number; physics: TilePhysics }[]): void {
         if (!this.map || changes.length === 0) return;
@@ -148,19 +142,25 @@ export class MapLayer {
     setTheme(theme: Theme): void {
         this.theme = theme;
         this.redrawStatic();
+        this.restyleConcealment();
     }
 
-    /**
-     * 품질/모션/섬광 설정 반영. 여기서는 참조만 바꾼다 — 이 값들이 영향을 주는 건 전부 매 프레임
-     * 다시 그려지는 레이어(수풀·연막·자기장)라서 따로 무효화할 게 없다.
-     */
+    /** 품질/모션/섬광 설정 반영. 수풀과 연막은 품질이 바뀐 때만 다시 만든다. */
     setRenderOptions(options: RenderOptions): void {
+        const qualityChanged = options.quality !== this.options.quality;
         this.options = options;
+        if (qualityChanged) this.restyleConcealment();
     }
 
-    /** 색각 보조 모드가 바뀌어 팔레트 값 자체가 달라졌을 때. 한 번 구워둔 정적 레이어를 다시 그린다. */
+    /** 색각 보조 모드가 바뀌어 팔레트 값 자체가 달라졌을 때. 한 번 구워둔 레이어를 다시 그린다. */
     refreshColors(): void {
         this.redrawStatic();
+        this.restyleConcealment();
+    }
+
+    private restyleConcealment(): void {
+        this.grassDirty = true;
+        this.smoke.restyle(this.theme, this.options.quality.smokeDotScale, this.alphaAt);
     }
 
     setFloorVariant(variant: FloorVariant): void {
@@ -203,18 +203,25 @@ export class MapLayer {
         if (changed) this.concealDirty = true;
     }
 
-    private alphaAt(x: number, y: number): number {
-        return this.tileAlphas.get(`${x},${y}`) ?? 1;
-    }
+    private readonly alphaAt = (x: number, y: number): number => this.tileAlphas.get(`${x},${y}`) ?? 1;
 
     getRegions(): RegionInfo[] {
-        return Array.from(this.smokeRegions.values());
+        return this.smoke.getRegions();
     }
 
-    /** 0..1 — how much of a gas region's concealment lifetime is left. Drives its fade + gauge ring. */
+    /** When each tile is gas, from the map bundle's timeline. null hides the lifetime gauges. */
+    setSmokeSchedule(schedule: SmokeSchedule | null): void {
+        this.smoke.setSchedule(schedule);
+    }
+
+    /** The snapshot clock the lifetime gauges are read at. */
+    setTick(tick: number): void {
+        this.smoke.setTick(tick);
+    }
+
+    /** 0..1 — how much of a gas region's lifetime is left. Only drives the gauge ring. */
     setRegionRemaining(id: string, remaining: number): void {
-        const region = this.smokeRegions.get(id);
-        if (region) region.remaining = Math.max(0, Math.min(1, remaining));
+        this.smoke.setRemaining(id, remaining);
     }
 
     /** Same, addressed by any tile belonging to the region — the form the wire protocol uses. */
@@ -224,26 +231,25 @@ export class MapLayer {
     }
 
     /**
-     * Per-frame cosmetic animation only (sway, dot shimmer, storm fill drift + border pulse) — no
-     * gameplay state changes here. Grass sway / smoke dot-shimmer are throttled to every 3rd frame
-     * (~20fps still reads as smooth for slow ambient motion, cuts their cost to a third) since their
-     * *shape* only changes on real tile edits, not every frame — but the storm fill can NOT be throttled
-     * the same way: unlike grass/smoke, its rect tracks a value (the safe zone) that's typically updated
-     * every frame by the caller as the barrier shrinks, so redrawing it on a stale cadence made the fill
-     * visibly lag behind the border (which redraws every frame) by up to 2 frames — the two drifted apart
-     * instead of tracking the same rect. Storm fill and border both redraw every frame instead.
-     *
-     * `concealDirty` is the same hazard in miniature: per-tile alphas track the viewer's position, so the
-     * throttle is bypassed on any frame they changed rather than letting a see-through patch lag up to two
-     * frames behind the player who caused it.
+     * Per-frame work. Grass and smoke are only re-emitted when something they depend on changed (tiles,
+     * tile alphas, theme, palette, quality, culled tile range) — see `SmokeLayer` for why that alone is
+     * not enough for smoke. The storm fill and border track a rect that moves every frame, so both are
+     * redrawn every frame; a stale cadence made the fill visibly lag behind the border.
      */
     update(t: number, view: ViewBounds): void {
-        this.frameCounter++;
-        if (this.frameCounter % this.options.quality.ambientFrameSkip === 0 || this.concealDirty) {
+        if (this.concealDirty) {
             this.concealDirty = false;
-            this.redrawGrass(view);
-            this.redrawSmoke(view);
+            this.grassDirty = true;
+            this.smoke.refreshAlphas(this.alphaAt);
         }
+        // Exactly the inputs of the grass view cull: it only changes when the view crosses a tile edge.
+        const range = `${Math.ceil(view.minX / TILE_SIZE)},${Math.ceil(view.minY / TILE_SIZE)},${Math.floor(view.maxX / TILE_SIZE)},${Math.floor(view.maxY / TILE_SIZE)}`;
+        if (this.grassDirty || range !== this.grassRange) {
+            this.grassDirty = false;
+            this.grassRange = range;
+            this.redrawGrass(view);
+        }
+        this.smoke.cull(view);
         this.redrawStormFill(t, view);
         this.redrawStormBorder(t);
     }
@@ -253,7 +259,7 @@ export class MapLayer {
         this.stormFillGfx.destroy();
         this.stormBorderGfx.destroy();
         this.grassGfx.destroy();
-        this.smokeGfx.destroy();
+        this.smoke.destroy();
     }
 
     private redrawStatic(): void {
@@ -376,9 +382,8 @@ export class MapLayer {
     }
 
     /**
-     * Tiles sharing an alpha are still unioned into one merged blob (so a solid patch has no internal
-     * seams); only differing alphas split into separate batches. Realistically that's two batches — the
-     * opaque bulk plus the see-through pocket around the viewer.
+     * One piece per tile (see `fillRoundedTiles`), so enclosed holes stay open and a patch has no seams.
+     * Corners round by the whole patch, not the alpha group, so the see-through pocket leaves no gaps.
      *
      * Each layer's own alpha is multiplied by the tile alpha rather than compositing the finished tile
      * once. Not identical to true group opacity, but monotonic and correct at both ends (at alpha 0 every
@@ -396,21 +401,16 @@ export class MapLayer {
         const visibleTiles = this.bushTiles.filter(([cx, cy]) => rectsIntersect(cx * TILE_SIZE, cy * TILE_SIZE, (cx + 1) * TILE_SIZE, (cy + 1) * TILE_SIZE, view));
         if (visibleTiles.length === 0) return;
 
-        for (const [tileAlpha, tiles] of this.groupByAlpha(visibleTiles)) {
+        const inBush = (x: number, y: number): boolean => this.bushSet.has(`${x},${y}`);
+        for (const [tileAlpha, tiles] of groupByAlpha(visibleTiles, this.alphaAt)) {
             if (tileAlpha <= 0) continue;
 
-            // Traced as one merged boundary per group, the same way smoke is. The old per-tile rounded
-            // blobs unioned correctly under fill (nonzero winding) but `strokePath` outlines *every*
-            // subpath, including the edges buried inside the union — so a solid patch of grass rendered
-            // as a visible grid of separate rounded squares.
-            g.beginPath();
-            for (const loop of outlineLoopsFor(tiles)) traceOrthogonalRoundedLoop(g, loop, GRASS.blobCornerRadius);
-
+            const fill = () => fillRoundedTiles(g, tiles, inBush, TILE_SIZE, GRASS.blobCornerRadius);
             g.fillStyle(dark ? Palette.grass[2] : Palette.grass[0], (dark ? 0.16 : 1) * tileAlpha);
-            g.fillPath();
+            fill();
             if (dark) {
                 g.fillStyle(Palette.black, 0.55 * tileAlpha);
-                g.fillPath();
+                fill();
             }
 
             const blades = this.options.quality.grassBlades;
@@ -435,103 +435,6 @@ export class MapLayer {
         for (const loop of outlineLoopsFor(visibleTiles)) traceOrthogonalRoundedLoop(g, loop, GRASS.blobCornerRadius);
         g.lineStyle(GRASS.blobStrokeWidth, dark ? Palette.grass[2] : Palette.grass[1], dark ? 0.7 : 0.9);
         g.strokePath();
-    }
-
-    /** Buckets tiles by their per-tile alpha. Alphas are already quantised on ingest, so the bucket count
-     * is bounded regardless of what the caller sent. */
-    private groupByAlpha(tiles: readonly (readonly [number, number])[]): Map<number, (readonly [number, number])[]> {
-        const groups = new Map<number, (readonly [number, number])[]>();
-        for (const tile of tiles) {
-            const alpha = this.alphaAt(tile[0], tile[1]);
-            const bucket = groups.get(alpha);
-            if (bucket) bucket.push(tile);
-            else groups.set(alpha, [tile]);
-        }
-        return groups;
-    }
-
-    /**
-     * Traces the smoke region's actual outer boundary (adjacent gas tiles merge into one silhouette,
-     * no internal edges between them) instead of unioning per-tile padded blobs — the earlier approach
-     * still stroked each tile's own rounded-rect edge, which showed as faint internal seams within a
-     * merged cluster. Padding is gone too (the outline sits exactly on the tile grid) since offsetting
-     * an arbitrary orthogonal polygon outward isn't worth the complexity here.
-     */
-    private redrawSmoke(view: ViewBounds): void {
-        const g = this.smokeGfx;
-        g.clear();
-        const dark = this.theme === 1;
-
-        // Each region is its own independent boundary-traced shape, so skipping whole off-screen
-        // regions here (bbox check, computed once in `load()`) is safe — unlike grass tiles there's no
-        // per-tile granularity to preserve, so this is a plain filter over regions instead of tiles.
-        const regionsInView = [...this.smokeRegions.values()].filter((r) => r.remaining > 0 && rectsIntersect(r.minX, r.minY, r.maxX, r.maxY, view));
-        if (regionsInView.length === 0) return;
-
-        // Phaser's WebGL Graphics renderer silently drops the stroke on the very first
-        // beginPath/fillPath×N/strokePath cycle issued right after clear() — reproducibly, only the
-        // first cycle each frame, regardless of which region/shape it is (confirmed by reversing
-        // iteration order: the failure moved to whichever region went first; a degenerate/off-screen
-        // warm-up stroke did NOT absorb it, only a real same-geometry one did). So: stroke the first
-        // (visible) region's outline once at alpha 0 purely to burn that first cycle before drawing
-        // anything visible.
-        const firstRegion = regionsInView[0]!;
-        g.lineStyle(SMOKE.strokeWidth, dark ? Palette.smoke[1] : Palette.smoke[2], 0);
-        g.beginPath();
-        for (const loop of firstRegion.outlineLoopsPx) traceOrthogonalRoundedLoop(g, loop, SMOKE.blobCornerRadius);
-        g.strokePath();
-
-        for (const region of regionsInView) {
-            // Same alpha-bucketing as grass. The whole-region outline is cached, so reuse it whenever the
-            // region is uniform (the overwhelmingly common case) and only re-trace when a viewer's
-            // see-through pocket actually splits this region into differently-lit parts.
-            const groups = this.groupByAlpha(region.tiles);
-            for (const [tileAlpha, tiles] of groups) {
-                if (tileAlpha <= 0) continue;
-                const alpha = region.remaining * tileAlpha;
-                const loops = groups.size === 1 ? region.outlineLoopsPx : outlineLoopsFor(tiles);
-
-                g.beginPath();
-                for (const loop of loops) traceOrthogonalRoundedLoop(g, loop, SMOKE.blobCornerRadius);
-
-                g.fillStyle(dark ? Palette.black : Palette.smoke[0], dark ? 0.85 * alpha : alpha);
-                g.fillPath();
-                if (dark) {
-                    g.fillStyle(Palette.smoke[1], 0.13 * alpha);
-                    g.fillPath();
-                }
-
-                const dotSpacing = SMOKE.dotSpacing * this.options.quality.smokeDotScale;
-                if (dotSpacing > 0) {
-                    g.fillStyle(dark ? Palette.smoke[1] : Palette.smoke[2], (dark ? 0.5 : 0.35) * alpha);
-                    for (const [cx, cy] of tiles) {
-                        const x0 = cx * TILE_SIZE, y0 = cy * TILE_SIZE;
-                        for (let dy = dotSpacing / 2; dy < TILE_SIZE; dy += dotSpacing) {
-                            for (let dx = dotSpacing / 2; dx < TILE_SIZE; dx += dotSpacing) {
-                                g.fillCircle(x0 + dx, y0 + dy, SMOKE.dotRadius);
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Silhouette once per region, not per alpha group — same reason as grass: stroking each
-            // group would ring the viewer's see-through pocket with its own outline.
-            g.beginPath();
-            for (const loop of region.outlineLoopsPx) traceOrthogonalRoundedLoop(g, loop, SMOKE.blobCornerRadius);
-            g.lineStyle(SMOKE.strokeWidth, dark ? Palette.smoke[1] : Palette.smoke[2], 0.8 * region.remaining);
-            g.strokePath();
-
-            // Lifetime gauge belongs to the region as a whole, so it's drawn once at full strength
-            // regardless of how the region got split above.
-            const gaugeAlpha = region.remaining;
-            g.lineStyle(SMOKE.gaugeWidth, dark ? Palette.smoke[1] : Palette.smoke[2], 0.3);
-            g.strokeCircle(region.centerX, region.centerY, SMOKE.gaugeRadius);
-            g.lineStyle(SMOKE.gaugeWidth, dark ? Palette.smoke[1] : Palette.smoke[2], 1);
-            g.beginPath();
-            g.arc(region.centerX, region.centerY, SMOKE.gaugeRadius, -Math.PI / 2, -Math.PI / 2 + gaugeAlpha * Math.PI * 2, false);
-            g.strokePath();
-        }
     }
 }
 

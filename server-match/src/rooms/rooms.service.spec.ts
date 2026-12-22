@@ -64,7 +64,7 @@ function makeService(redis = new FakeRedis(), stats: unknown = null): RoomsServi
     };
     const sanctions = { reconcileLoginStatus: async () => 'ACTIVE', isGameRestricted: async () => false };
     const results = {
-        addAssignmentByRoom: async () => '11111111-1111-4111-8111-111111111111',
+        addAssignmentByRoom: async () => ({ matchId: '11111111-1111-4111-8111-111111111111', inserted: true }),
         removeAssignment: async () => undefined,
         issueMatch: async () => undefined,
         confirmRoom: async () => undefined,
@@ -445,4 +445,74 @@ test('경기 제한 계정은 방으로 들어오는 모든 길에서 막힌다'
             error instanceof ForbiddenException
             && (error.getResponse() as { code?: string }).code === 'GAME_RESTRICTED');
     }
+});
+
+test('참가가 실패해도 이 요청이 만들지 않은 경기 배정은 지우지 않는다', async () => {
+    for (const inserted of [false, true]) {
+        for (const failure of ['reply', 'throw'] as const) {
+            for (const quick of [false, true]) {
+                const redis = new FakeRedis();
+                redis.sorted.set('dev:rooms:waiting', ['room-id']);
+                addLiveRoom(redis, 'room-id');
+                const service = makeService(redis);
+                const removed: string[] = [];
+                Object.assign((service as any).results, {
+                    addAssignmentByRoom: async () => ({ matchId: 'match', inserted }),
+                    removeAssignment: async (matchId: string) => { removed.push(matchId); },
+                });
+                (service as any).sendCommand = async (): Promise<ControlReply> => {
+                    if (failure === 'throw') throw new ServiceUnavailableException({ code: 'COMMAND_TIMEOUT' });
+                    return { v: CONTROL_VERSION, requestId: 'r', serverId: 'game-a', ok: false, code: ControlErrorCode.RoomFull, payload: null };
+                };
+                await assert.rejects(quick
+                    ? service.quickJoin(1, '203.0.113.1')
+                    : service.join(1, 'room-id', undefined, '203.0.113.1'));
+                assert.deepEqual(removed, inserted ? ['match'] : [], `${quick ? 'quickJoin' : 'join'} ${failure} inserted=${inserted}`);
+            }
+        }
+    }
+});
+
+test('틀린 방 비밀번호가 쌓이면 그 방의 비밀번호 입장을 잠그고, 맞는 입장은 세지 않는다', async () => {
+    const redis = new FakeRedis();
+    addLiveRoom(redis, 'private-room', 'game-a', true);
+    const service = makeService(redis);
+    let correct = false;
+    let commands = 0;
+    (service as any).sendCommand = async (): Promise<ControlReply> => {
+        commands += 1;
+        return {
+            v: CONTROL_VERSION,
+            requestId: 'request',
+            serverId: 'game-a',
+            ok: correct,
+            code: correct ? null : ControlErrorCode.BadPassword,
+            payload: correct ? { ticket: 't' } : null,
+        } as ControlReply;
+    };
+    const attempt = async (ip: string, password: string) => {
+        // 자리 청구와 분당 요청 버킷은 이 테스트의 관심이 아니다.
+        for (const key of [...redis.values.keys()]) {
+            if (key.includes('active-room') || key.includes('room-join-rate')) redis.values.delete(key);
+        }
+        return service.join(1, 'private-room', password, ip);
+    };
+    const limited = (error: any) => error?.response?.code === 'JOIN_RATE_LIMITED';
+
+    correct = true;
+    for (let count = 0; count < 40; count++) await attempt('198.51.100.1', '1234');
+
+    correct = false;
+    for (let count = 0; count < 10; count++) await assert.rejects(attempt('203.0.113.1', 'no'), ConflictException);
+    // 한 IP는 여기까지다. 방은 아직 안 잠겼다.
+    let before = commands;
+    await assert.rejects(attempt('203.0.113.1', 'no'), limited);
+    assert.equal(commands, before);
+    for (const ip of ['203.0.113.2', '203.0.113.3']) {
+        for (let count = 0; count < 10; count++) await assert.rejects(attempt(ip, 'no'), ConflictException);
+    }
+    correct = true;
+    before = commands;
+    await assert.rejects(attempt('198.51.100.1', '1234'), limited);
+    assert.equal(commands, before);
 });

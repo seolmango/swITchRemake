@@ -1,4 +1,4 @@
-import React, { useCallback, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { toContentDelta } from '../../../components/layout/forcedLandscape.ts';
 import type { Theme } from '../../types.ts';
 import { Color, statusInkColors } from '../../../theme/color.ts';
@@ -55,6 +55,10 @@ export const MoveJoystick: React.FC<Props> = ({ theme, size, label }) => {
         setKnob(null);
         clearTouchDirection();
     }, []);
+
+    // 손가락을 댄 채로 탈락·경기 종료·설정 열기가 오면 pointerup 없이 사라진다. 방향은 모듈에 남는
+    // 값이라 여기서 안 지우면 다음 경기에서 캐릭터가 혼자 걷는다.
+    useEffect(() => clearTouchDirection, []);
 
     const active = knob !== null;
     const infoInk = statusInkColors(theme).info;

@@ -30,6 +30,8 @@ export const AGGREGATE_IP_LIMIT = 1_200;
 export const AGGREGATE_ACTOR_LIMIT = 300;
 const AGGREGATE_WINDOW_MS = 60_000;
 const AUTH_TARGET_LIMIT = 5;
+// (이메일, IP)보다 넉넉한 이메일 전체 상한. 한 IP는 위의 좁은 한도만큼만 여기에 보탤 수 있다.
+export const AUTH_EMAIL_CEILING = 30;
 
 export function rateLimitRelaxed(): boolean {
     return process.env.RATE_LIMIT_RELAXED === 'true';
@@ -138,7 +140,11 @@ export class RateLimiterGuard extends RedisRateGuard {
      * 인자 없이 만든다. 그러면 `this.reflector`가 undefined인 채로 요청을 맞아 레이트리밋이
      * 걸린 모든 경로가 500을 낸다 — 이 서버에서는 사실상 API 전체다.
      */
-    constructor(reflector: Reflector, redis: RedisService) {
+    constructor(
+        reflector: Reflector,
+        redis: RedisService,
+        private readonly security: SessionSecurityService,
+    ) {
         super(reflector, redis);
     }
 
@@ -152,13 +158,18 @@ export class RateLimiterGuard extends RedisRateGuard {
             await this.consume(`auth-rate:route:${this.routeScope(context)}:actor:${actor}`, options.limit, options.ttl);
         }
 
+        /*
+         * 이메일만 알면 되는 요청이라, 이메일만으로 좁게 세면 남이 몇 번 두드려 주인을 잠근다.
+         * 좁은 한도는 (이메일, IP)에 걸고, 로그인은 메일 요청(인증·재설정·가입)과 따로 센다.
+         * 로그인의 이메일 전체 상한은 여기 두지 않는다 — 가드는 사람 확인 증명을 보기 전에 돈다.
+         * HumanChallengeService.assertLoginAllowed가 증명을 받은 뒤에 센다.
+         */
         const target = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
         if (target) {
-            await this.consume(
-                `auth-rate:target:${target}`,
-                AUTH_TARGET_LIMIT,
-                AGGREGATE_WINDOW_MS,
-            );
+            const login = req.routeOptions?.url === '/auth/login';
+            const bucket = `auth-rate:target:${login ? 'login' : 'mail'}:${target}`;
+            await this.consume(`${bucket}:ip:${this.security.hmacIp(String(req.ip))}`, AUTH_TARGET_LIMIT, AGGREGATE_WINDOW_MS);
+            if (!login) await this.consume(bucket, AUTH_EMAIL_CEILING, AGGREGATE_WINDOW_MS);
         }
 
         /*

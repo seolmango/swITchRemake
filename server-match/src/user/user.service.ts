@@ -295,6 +295,8 @@ export class UserService {
                 });
             }
             const revokedCount = await this.sessionService.revokeOthers(userId, currentSessionId, tx);
+            // 남겨 두면 예전에 2차 인증을 통과한 기기가 새 비밀번호에서도 2차를 건너뛴다.
+            await tx.delete(schema.trustedDevices).where(eq(schema.trustedDevices.userId, userId));
             const tokens = await this.authService.renewPasswordSession(tx, updated, currentSessionId);
             return { revokedCount, ...tokens };
         });

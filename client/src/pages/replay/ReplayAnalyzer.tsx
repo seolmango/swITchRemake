@@ -120,18 +120,20 @@ export const ReplayAnalyzer: React.FC<ReplayAnalyzerProps> = ({ manifest, frames
     const drawUpTo = useCallback((target: number, withEffects: boolean) => {
         const current = engineRef.current;
         if (!current || !mapReady.current || simulationHz === null || frames.length === 0) return;
+        // 엔진의 보간 시계는 초당 tick으로 돈다. 배속을 곱해 넘기지 않으면 느릴 때는 멈칫하고 빠를 때는 튄다.
+        const rate = simulationHz * speed;
         const applied = appliedRef.current;
         if (applied >= 0 && target > applied && target - applied <= MAX_INCREMENTAL_FRAMES) {
             for (let i = applied + 1; i <= target; i++) {
                 if (withEffects) playEffects(current, i, 'before');
-                current.applySnapshot(bufferFor(i), simulationHz);
+                current.applySnapshot(bufferFor(i), rate);
                 if (withEffects) playEffects(current, i, 'after');
             }
         } else if (target !== applied) {
             // 델타 프레임이라 아무 데서나 시작할 수 없다. 앞선 full 프레임부터 훑어 와야 그 tick이 완성된다.
             let start = target;
             while (start > 0 && !frames[start]!.full) start -= 1;
-            for (let i = start; i <= target; i++) current.applySnapshot(bufferFor(i), simulationHz);
+            for (let i = start; i <= target; i++) current.applySnapshot(bufferFor(i), rate);
             // 멀리 건너뛰었으면 카메라도 바로 옮긴다. 따라가기의 부드러운 이동으로 맵을 가로지르면 장면을 놓친다.
             const focus = focusRef.current;
             const sample = focus === null ? undefined : analysis.states[target]?.players.find((p) => p.id === focus);
@@ -145,7 +147,7 @@ export const ReplayAnalyzer: React.FC<ReplayAnalyzerProps> = ({ manifest, frames
             }
         }
         appliedRef.current = target;
-    }, [frames, simulationHz, bufferFor, playEffects, analysis]);
+    }, [frames, simulationHz, speed, bufferFor, playEffects, analysis]);
 
     useEffect(() => { drawUpTo(position, playing && speed <= 2); }, [position, drawUpTo, playing, speed]);
 
@@ -186,9 +188,10 @@ export const ReplayAnalyzer: React.FC<ReplayAnalyzerProps> = ({ manifest, frames
         let cancelled = false;
         void (async () => {
             try {
-                const { view, simulationHz: mapHz } = await verifiedMapView(manifest.mapId, manifest.mapBundleHash, gameOrigin);
+                const { view, smoke, simulationHz: mapHz } = await verifiedMapView(manifest.mapId, manifest.mapBundleHash, gameOrigin);
                 if (cancelled || engineRef.current !== engine) return;
                 engine.map.load(view);
+                engine.map.setSmokeSchedule(smoke);
                 setMapView(view);
                 await engine.whenReady();
                 if (cancelled || engineRef.current !== engine) return;

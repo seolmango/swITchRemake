@@ -49,6 +49,8 @@ export interface LobbyMember {
     reconnectUntil: number | null;
     latestInput: InputState | null;
     lastInputSequence: number | null;
+    /** 마지막으로 받아들인 입력의 시각. 오래되면 held input을 버린다. */
+    lastInputAt: number;
 }
 
 export type HoldFailure = 'duplicate' | 'full';
@@ -150,6 +152,7 @@ export class LobbyRoster {
             reconnectUntil: null,
             latestInput: null,
             lastInputSequence: null,
+            lastInputAt: 0,
         };
         this.#members.set(userId, member);
         if (this.#hostUserId === null) this.#hostUserId = userId;
@@ -183,6 +186,7 @@ export class LobbyRoster {
             reconnectUntil,
             latestInput: null,
             lastInputSequence: null,
+            lastInputAt: 0,
         };
         this.#members.set(member.userId, seated);
         // 넘어온 순서 번호를 그대로 쓰므로, 다음에 들어오는 사람이 겹치지 않게 뒤로 민다.

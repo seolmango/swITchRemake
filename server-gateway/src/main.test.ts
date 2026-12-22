@@ -174,3 +174,41 @@ test('a map download skips a worker that just exited and is served by the next o
         await Promise.all([new Promise<void>((resolve) => proxy.close(() => resolve())), new Promise<void>((resolve) => alive.close(() => resolve()))]);
     }
 });
+
+/** 한도 1에서 요청을 차례로 보내고 상태 코드를 돌려준다. 업스트림이 없으므로 통과한 요청은 502다. */
+async function replayStatuses(trustedProxies: readonly string[], forwarded: readonly string[]): Promise<number[]> {
+    const limiter = new IpRateLimiter(() => 0);
+    const heartbeat = { serverId: 'game', internalAddress: 'http://127.0.0.1:1', connections: 0 } as GameServerHeartbeat;
+    const proxy = createServer((req, res) => handleRequest(
+        { servers: new Map([['game', heartbeat]]) }, limiter, req, res,
+        { connectTimeoutMs: 500, responseTimeoutMs: 500, replayRequestsPerMinute: 1, trustedProxies },
+    ));
+    const port = await listen(proxy);
+    try {
+        const statuses: number[] = [];
+        for (const value of forwarded) {
+            statuses.push(await new Promise<number>((resolve, reject) => {
+                get({ host: '127.0.0.1', port, path: `/replays/match.swrp?ticket=${'t'.repeat(32)}`, headers: { 'x-forwarded-for': value } },
+                    (response) => { response.resume(); resolve(response.statusCode!); }).on('error', reject);
+            }));
+        }
+        return statuses;
+    } finally {
+        proxy.closeAllConnections();
+        await new Promise<void>((resolve) => proxy.close(() => resolve()));
+    }
+}
+
+test('신뢰하지 않는 상대가 꾸민 X-Forwarded-For로는 새 버킷이 생기지 않는다', async () => {
+    for (const trusted of [[], ['10.0.0.0/8']]) {
+        assert.deepEqual(await replayStatuses(trusted, ['198.51.100.1', '198.51.100.2']), [502, 429]);
+    }
+});
+
+test('신뢰하는 프록시 뒤에서는 클라이언트마다 따로 세고 왼쪽에 끼운 값은 무시한다', async () => {
+    assert.deepEqual(await replayStatuses(['127.0.0.1', '10.0.0.0/8'], [
+        '203.0.113.7, 10.0.0.8',
+        '203.0.113.9, 10.0.0.8',
+        '1.2.3.4, 203.0.113.7, 10.0.0.8',
+    ]), [502, 502, 429]);
+});

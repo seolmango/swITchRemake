@@ -296,7 +296,7 @@ function drawBars(g: Phaser.GameObjects.Graphics, s: PlayerVisualState, theme: T
     const x = 0;
     let by = -PLAYER.radius - BAR.startOffset;
 
-    // Same Phaser Graphics quirk as MapLayer.redrawSmoke: the first fill+stroke cycle issued right
+    // Same Phaser Graphics quirk as SmokeLayer.drawLine: the first fill+stroke cycle issued right
     // after clear() can drop its stroke. This loop below does exactly that pattern per active effect,
     // so burn the first cycle here at alpha 0 before drawing anything that needs to actually show.
     strokeRoundedRect(g, -BAR.width / 2, by - BAR.height, BAR.width, BAR.height, BAR.radius, 0, 0, 1);

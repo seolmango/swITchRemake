@@ -107,7 +107,7 @@ function prepare() {
         AUDIT_MAIL_URL: 'http://mailpit:8025', E2E_BASE_URL: 'http://web',
         PORT: '3000', GAME_HOST: '0.0.0.0', GAME_INTERNAL_HOST: '127.0.0.1', GAME_PORT: '4000',
         GAME_MAP_BUNDLE: '/app/server-game/maps/server_maps.json', GAME_ALLOWED_ORIGINS: 'http://web', GAME_TRUSTED_PROXIES: 'loopback,uniquelocal',
-        MATCH_TRUSTED_PROXIES: 'uniquelocal', GATEWAY_HOST: '0.0.0.0', GATEWAY_PORT: '4100', GATEWAY_ALLOWED_GAME_HOSTS: '127.0.0.1,localhost,::1',
+        MATCH_TRUSTED_PROXIES: 'uniquelocal', GATEWAY_TRUSTED_PROXIES: 'loopback,uniquelocal', GATEWAY_HOST: '0.0.0.0', GATEWAY_PORT: '4100', GATEWAY_ALLOWED_GAME_HOSTS: '127.0.0.1,localhost,::1',
         SUPERVISOR_MIN_SERVERS: '1', SUPERVISOR_MAX_SERVERS: '2',
         SUPERVISOR_SCALE_UP_LOAD: '3', SUPERVISOR_SCALE_DOWN_LOAD: '1.3', SUPERVISOR_COOLDOWN_MS: '5000',
         REPLAY_ENABLED: 'true', REPLAY_STORE: 'local', REPLAY_LOCAL_DIR: '/app/replays', REPLAY_SIGNING_KEY_ID: 'audit',
@@ -128,7 +128,12 @@ function build(values) {
     const audit = docker(['run', '--rm', '--network', 'bridge', '--entrypoint', 'node', values.AUDIT_BACKEND_IMAGE, 'scripts/verify/dependencies.cjs'], { allowFailure: true, quiet: true, timeoutMs: 120_000 });
     mkdirSync(evidence, { recursive: true });
     writeFileSync(resolve(evidence, 'dependencies.json'), sanitize(audit.stdout));
-    if (audit.status !== 0) { process.stdout.write(sanitize(audit.stdout)); throw new Error('Production dependency audit rejected this build or advisory query failed'); }
+    if (audit.status !== 0) {
+        process.stdout.write(sanitize(audit.stdout));
+        // dependencies.cjs가 1(취약점)과 2(조회 실패)를 가른다. 패키지 이름은 위 stderr에 찍혀 있다.
+        throw new Error(audit.status === 1 ? 'Production dependencies have high/critical advisories (packages listed above); update them'
+            : `Production dependency advisory query did not complete (exit ${audit.status}); no verdict on the dependencies`);
+    }
     docker(['build', '-f', 'deploy/verify/Dockerfile.web', '--build-arg', `AUDIT_BACKEND_IMAGE=${values.AUDIT_BACKEND_IMAGE}`, '-t', values.AUDIT_WEB_IMAGE, '.']);
     docker(['build', '-f', 'deploy/verify/Dockerfile.runner', '--build-arg', `AUDIT_BACKEND_IMAGE=${values.AUDIT_BACKEND_IMAGE}`, '-t', values.AUDIT_RUNNER_IMAGE, '.']);
 }
@@ -228,6 +233,24 @@ function verifyScaling() {
     collect();
     if (result.status !== 0) throw new Error('Scaling failed actual OS worker process gate');
 }
+/*
+ * 증감 점검은 runner의 단계가 아니라 여기서 따로 돈다. 방·워커 수를 통째로 쓰므로 다른 흐름이 모두 끝난
+ * 뒤 혼자 돌아야 하고, 옆에서 프로세스를 세는 관찰자가 같이 떠 있어야 한다. 관찰자에는 시간 제한이
+ * 있어서 흐름 바로 앞에서 띄운다.
+ */
+function scaling() {
+    observeScaling();
+    const result = compose(['run', '--rm', '--no-deps', 'runner', 'node', 'node_modules/@playwright/test/cli.js', 'test', '--config', 'e2e/playwright.config.ts', 'specs/scaling'], { allowFailure: true, timeoutMs: 420_000 });
+    collect();
+    keepBrowserSummary('scaling');
+    if (result.status) throw new Error('Scaling flow failed');
+    verifyScaling();
+}
+// Playwright는 실행할 때마다 summary.json을 덮어쓴다. 한 스택에서 두 번 이상 돌면 이름을 붙여 남긴다.
+function keepBrowserSummary(label) {
+    const summary = resolve(evidence, 'audit', 'summary.json');
+    if (existsSync(summary)) writeFileSync(resolve(evidence, `browser-${label}-${Date.now()}.json`), readFileSync(summary));
+}
 function stalledWorker() {
     // The probe independently validates idle audit-only PID identities and has a detached resume watchdog.
     compose(['cp', 'scripts/verify/stalled-worker.cjs', 'cluster:/app/scripts/verify/stalled-worker.cjs'], { timeoutMs: 15_000 });
@@ -303,11 +326,10 @@ try {
     if (action === 'run' || action === 'test') {
         const current = readFileSync(envPath, 'utf8');
         writeFileSync(envPath, current.replace(/^AUDIT_MODE=.*$/m, `AUDIT_MODE=${mode}`).replace(/^AUDIT_AREAS=.*$/m, `AUDIT_AREAS=${requestedAreas}`), { mode: 0o600 });
-        if (mode === 'extended') observeScaling();
         const result = compose(['up', '--no-deps', '--abort-on-container-exit', '--exit-code-from', 'runner', 'runner'], { allowFailure: true, timeoutMs: 4_200_000 });
         collect();
         if (result.status) process.exitCode = result.status;
-        else if (mode === 'extended') { verifyScaling(); faults(); stalledWorker(); }
+        else if (mode === 'extended') { keepBrowserSummary('core'); scaling(); faults(); stalledWorker(); }
     }
     if (action === 'faults') faults();
     if (action === 'stalled-worker') stalledWorker();
@@ -321,21 +343,14 @@ try {
         if (grepIndex >= 0 && (browserArgs.length !== grepIndex + 2 || !browserArgs[grepIndex + 1] || browserArgs[grepIndex + 1].length > 100)) throw new Error('Browser grep must be a single bounded pattern');
         const result = compose(['run', '--rm', '--no-deps', 'runner', 'node', 'node_modules/@playwright/test/cli.js', 'test', '--config', 'e2e/playwright.config.ts', ...specs.map(spec => `specs/${spec}`), ...browserArgs.slice(specs.length)], { allowFailure: true, timeoutMs: 1_800_000 });
         collect();
-        const summary = resolve(evidence, 'audit', 'summary.json');
-        if (existsSync(summary)) writeFileSync(resolve(evidence, `browser-${specs.join('-').replaceAll('.spec.ts', '').replaceAll('/', '_')}-${Date.now()}.json`), readFileSync(summary));
+        keepBrowserSummary(specs.join('-').replaceAll('.spec.ts', '').replaceAll('/', '_'));
         if (result.status) process.exitCode = result.status;
     }
     if (action === 'bots') {
         const result = compose(['run', '--rm', '--no-deps', 'runner', 'node', 'scripts/verify/bots.cjs', ...process.argv.slice(4)], { allowFailure: true, timeoutMs: 330_000 });
         if (result.status) process.exitCode = result.status;
     }
-    if (action === 'scaling') {
-        observeScaling();
-        const result = compose(['run', '--rm', '--no-deps', 'runner', 'node', 'node_modules/@playwright/test/cli.js', 'test', '--config', 'e2e/playwright.config.ts', 'specs/scaling'], { allowFailure: true, timeoutMs: 330_000 });
-        collect();
-        if (result.status) process.exitCode = result.status;
-        else verifyScaling();
-    }
+    if (action === 'scaling') scaling();
     if (action === 'status') compose(['ps']);
     if (action === 'progress') {
         const tail = Number(process.argv[4] ?? 12);

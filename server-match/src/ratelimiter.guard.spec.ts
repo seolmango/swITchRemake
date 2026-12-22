@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { HttpException, ServiceUnavailableException } from '@nestjs/common';
-import { AGGREGATE_ACTOR_LIMIT, AGGREGATE_IP_LIMIT, PreAuthIpRateLimiterGuard, RateLimiterGuard, assertRateLimitPolicy, rateLimitRelaxed } from './ratelimiter.guard';
+import { AGGREGATE_ACTOR_LIMIT, AGGREGATE_IP_LIMIT, AUTH_EMAIL_CEILING, PreAuthIpRateLimiterGuard, RateLimiterGuard, assertRateLimitPolicy, rateLimitRelaxed } from './ratelimiter.guard';
 import { createHash } from 'node:crypto';
 
 /** 이 플래그는 환경변수 하나로 한도를 50배로 벌린다. 실수로 운영에 딸려 가면 안 된다. */
@@ -64,8 +64,8 @@ function guardHarness(request: Record<string, any>, limit = 2) {
         options,
         context,
         pre: new PreAuthIpRateLimiterGuard(reflector as never, redis as never, security as never),
-        actor: new RateLimiterGuard(reflector as never, redis as never),
-        anotherActor: new RateLimiterGuard(reflector as never, redis as never),
+        actor: new RateLimiterGuard(reflector as never, redis as never, security as never),
+        anotherActor: new RateLimiterGuard(reflector as never, redis as never, security as never),
     };
 }
 
@@ -102,7 +102,8 @@ test('인증 요청은 IP, actor, 정규화한 대상 이메일 버킷을 모두
         'auth-rate:ip:hmac:203.0.113.7',
         'auth-rate:route:TestController.testRoute:actor:guest:g:one',
         'auth-rate:route:TestController.testRoute:ip:hmac:203.0.113.7',
-        'auth-rate:target:victim@example.com',
+        'auth-rate:target:mail:victim@example.com',
+        'auth-rate:target:mail:victim@example.com:ip:hmac:203.0.113.7',
     ]);
 });
 
@@ -217,10 +218,11 @@ test('MFA status reads do not spend the shared second-factor attempt budget', as
 });
 
 test('changing authentication route or MFA challenge does not reset attack-target caps', async () => {
-    const request = { ip: '203.0.113.24', handler: function login() {}, body: { email: 'victim@example.com', challengeToken: '' } };
+    const request = { ip: '203.0.113.24', handler: function sendVerificationEmail() {}, routeOptions: { url: '/auth/verify' }, body: { email: 'victim@example.com', challengeToken: '' } };
     const harness = guardHarness(request, 60);
     for (let count = 0; count < 5; count++) await harness.actor.canActivate(harness.context as never);
     request.handler = function resetPassword() {};
+    request.routeOptions.url = '/auth/password/reset';
     request.body.email = ' Victim@EXAMPLE.com ';
     await assert.rejects(harness.actor.canActivate(harness.context as never), HttpException);
     const mfaRequest = { ip: '203.0.113.25', handler: function loginMfa() {}, body: { challengeToken: '' } };
@@ -232,4 +234,34 @@ test('changing authentication route or MFA challenge does not reset attack-targe
     mfaRequest.handler = function resendMfa() {};
     mfaRequest.body.challengeToken = `${'a'.repeat(64)}.${'B'.repeat(43)}`;
     await assert.rejects(mfa.actor.canActivate(mfa.context as never), HttpException);
+});
+
+const loginRequest = (ip: string) => ({ ip, routeOptions: { url: '/auth/login' }, body: { email: 'victim@example.com' } });
+
+test('남이 로그인을 두드려도 다른 IP의 주인은 로그인과 재설정을 할 수 있다', async () => {
+    const request = loginRequest('203.0.113.66');
+    const harness = guardHarness(request, 60);
+    for (let count = 0; count < 5; count++) await harness.actor.canActivate(harness.context as never);
+    for (let count = 0; count < 100; count++) {
+        await assert.rejects(harness.actor.canActivate(harness.context as never), HttpException);
+    }
+    // 가드는 증명 전에 돌므로 로그인의 이메일 전체 상한을 건드리지 않는다.
+    assert.equal(harness.counts.has('auth-rate:target:login:victim@example.com'), false);
+    request.ip = '198.51.100.1';
+    assert.equal(await harness.actor.canActivate(harness.context as never), true);
+    request.ip = '203.0.113.66';
+    request.routeOptions.url = '/auth/password/reset';
+    assert.equal(await harness.actor.canActivate(harness.context as never), true);
+});
+
+test('메일 요청은 IP를 바꿔도 이메일 전체 상한에 걸린다', async () => {
+    const request = loginRequest('');
+    request.routeOptions.url = '/auth/password/reset';
+    const harness = guardHarness(request, 60);
+    for (let count = 0; count < AUTH_EMAIL_CEILING; count++) {
+        request.ip = `198.51.100.${count}`;
+        await harness.actor.canActivate(harness.context as never);
+    }
+    request.ip = '192.0.2.1';
+    await assert.rejects(harness.actor.canActivate(harness.context as never), HttpException);
 });

@@ -1,5 +1,6 @@
 import { TilePhysics, type MapMarker, type MapZone } from 'shared';
 import type { MapView } from './index.ts';
+import { buildSmokeSchedule, type MapTimeline, type SmokeSchedule } from './internal/smokeSchedule.ts';
 
 export interface RuntimeMapBundle {
     schemaVersion: number;
@@ -9,6 +10,8 @@ export interface RuntimeMapBundle {
     maps: Record<string, {
         size: number;
         initial_map: number[][];
+        /** tick → 타일 변경. 서버가 적용하는 것과 같은 데이터다. */
+        timeline?: MapTimeline;
         /**
          * 마커와 구역. **서버와 같은 번들에서 온다.**
          *
@@ -76,6 +79,8 @@ export interface VerifiedMap {
      */
     markers: readonly MapMarker[];
     zones: readonly MapZone[];
+    /** 가스 타일의 수명. 훈련장은 서버가 timeline을 비우므로 쓰는 쪽이 버려야 한다. */
+    smoke: SmokeSchedule;
 }
 
 export async function verifiedMapView(mapId: string, expectedHash: string, gameOrigin: string): Promise<VerifiedMap> {
@@ -91,5 +96,6 @@ export async function verifiedMapView(mapId: string, expectedHash: string, gameO
         view: { cols: map.size, rows: map.size, tiles: map.initial_map as MapView['tiles'] },
         markers: map.markers ?? [],
         zones: map.zones ?? [],
+        smoke: buildSmokeSchedule(map.initial_map, map.timeline ?? {}),
     };
 }

@@ -31,7 +31,7 @@ const STAGES = [
     ['static', 'e2e-typecheck', ['node_modules/typescript/bin/tsc', '--project', 'e2e/tsconfig.json']],
     ['static', 'lint', ['scripts/run-workspaces.cjs', 'lint', 'client']],
     ['unit', 'unit', ['scripts/run-workspaces.cjs', 'test', 'shared', 'server-match', 'server-game', 'server-gateway', 'server-supervisor', 'client']],
-    ['unit', 'tool-unit', ['--test', 'scripts/env/env.test.cjs', 'scripts/verify/environment.test.cjs', 'scripts/verify/replay-keys.test.cjs', 'scripts/verify/bots.test.cjs']],
+    ['unit', 'tool-unit', ['--test', 'scripts/env/env.test.cjs', 'scripts/verify/environment.test.cjs', 'scripts/verify/replay-keys.test.cjs', 'scripts/verify/bots.test.cjs', 'scripts/verify/dependencies.test.cjs']],
     ['security', 'egress', ['scripts/verify/fault-probe.cjs', 'egress']],
     ['security', 'result-durability', ['scripts/verify/result-durability.cjs']],
     ['security', 'atomic-handoff', ['scripts/verify/atomic-handoff.cjs']],

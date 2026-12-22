@@ -20,6 +20,7 @@ import {
     type ServerMessage,
     type SkillId,
     type SkillRejection, type PlayerControl, type GameSpawn } from 'shared';
+import { NETWORK } from '../config/network';
 import type { SeatReservation } from '../gateway/ticket-store';
 import { resolveInput } from '../simulation/movement';
 import type { ResolvedInput } from '../simulation/world';
@@ -61,8 +62,11 @@ export interface RoomLifecyclePort {
     /** 방이 사라졌다. 결과를 내보내지 않고 돌던 세션만 내린다. */
     stopRoom(roomId: string): void;
     connectionChanged(roomId: string, playerId: number, connected: boolean): void;
-    /** 경기 중 연결이 끊긴 참가자를 즉시 시뮬레이션에서 탈락시킨다. */
-    participantDisconnected(roomId: string, playerId: number): void;
+    /**
+     * 경기 중 연결이 끊긴 참가자를 즉시 시뮬레이션에서 탈락시킨다. 여럿이면 한 번에 넘긴다 —
+     * 하나씩 넘기면 첫 사람의 탈락으로 경기가 끝나고 아직 안 지운 빈자리가 승리자가 된다.
+     */
+    participantDisconnected(roomId: string, ...playerIds: number[]): void;
     participantRemoved(roomId: string, playerId: number, reason: string): void;
 }
 
@@ -168,6 +172,10 @@ export class Room {
     readonly #roster: LobbyRoster;
     readonly #startLock: StartLock;
     readonly #kickedUsers = new Set<ActorId>();
+    /** 이 방에 들어온 적 있는 사람. 나갔다 다시 들어오는 것으로는 방 수명이 늘지 않는다. */
+    readonly #seenUsers = new Set<ActorId>();
+    /** 방 생성, 마지막 경기 종료, 처음 보는 사람의 입장 중 가장 늦은 시각. */
+    #activeAt: number;
     #mapId: string;
     /** 매칭 서버가 방 배정 시 발급한 경기 id. 인게임 서버는 새 값을 만들 권한이 없다. */
     #matchId: string;
@@ -220,7 +228,9 @@ export class Room {
         this.#password = options.password;
         this.#options = options;
         this.#now = options.now ?? Date.now;
-        this.#stateMachine = new RoomStateMachine(this.#now());
+        this.#activeAt = this.#now();
+        this.#stateMachine = new RoomStateMachine(this.#activeAt);
+        if (options.ownerReservation !== undefined) this.#seenUsers.add(options.ownerReservation.userId);
         this.#roster = new LobbyRoster(options.capacity);
         this.#startLock = new StartLock({
             joinLockMs: options.timing.startLockOnJoinMs,
@@ -363,6 +373,10 @@ export class Room {
         const role = this.state === RoomState.Playing ? PlayerRole.Waiting : PlayerRole.Player;
         const member = this.#roster.claim(reservation.userId, now, role);
         if (member === null) return null;
+        if (!this.#seenUsers.has(reservation.userId)) {
+            this.#seenUsers.add(reservation.userId);
+            this.#activeAt = now;
+        }
         this.#startLock.applyJoin(now);
         if (this.state === RoomState.Allocating) this.#stateMachine.transition(RoomState.Waiting, now);
         this.#directoryChanged();
@@ -461,6 +475,7 @@ export class Room {
     public adoptMembers(members: readonly AdoptedRoomMember[]): void {
         const now = this.#now();
         for (const member of members) {
+            this.#seenUsers.add(member.userId);
             this.#roster.adopt(member, now + this.#options.timing.reconnectGraceMs);
         }
         // ALLOCATING은 "첫 사람이 아직 안 앉았다"는 뜻이다. 넘어온 방은 이미 대기실이었고
@@ -696,6 +711,7 @@ export class Room {
             throw new Error(`invalid winner ids for match ${this.matchId}: ${winnerIds.join(',')}`);
         }
         const now = this.#now();
+        this.#activeAt = now;
         this.#postGameEndsAt = now + this.#options.timing.postGameMs;
         this.#stateMachine.transition(RoomState.PostGame, now);
         // 끝난 경기를 다시 알려 주면 안 된다. 이 뒤에 들어온 사람은 결과 화면을 봐야 한다.
@@ -877,16 +893,23 @@ export class Room {
         if (member.lastInputSequence !== null && !isNewerSequence(input.sequence, member.lastInputSequence)) return false;
         member.lastInputSequence = input.sequence;
         member.latestInput = input;
+        member.lastInputAt = this.#now();
         return true;
     }
 
-    /** 시뮬레이션 tick마다 최신 상태를 읽는다. 새 패킷이 없어도 held input은 유지된다. */
+    /**
+     * 시뮬레이션 tick마다 최신 상태를 읽는다. 새 패킷이 없어도 held input은 유지되지만,
+     * INPUT_STALE_MS를 넘게 아무것도 안 오면 내보내지 않는다 — 입력이 없는 캐릭터는 멈춘다(§5.4).
+     * 리플레이는 입력이 아니라 그 결과인 권위 프레임을 기록하므로 똑같이 재생된다.
+     */
     public resolvedInputs(): ResolvedInput[] {
         if (this.state !== RoomState.Playing) return [];
         const result: ResolvedInput[] = [];
+        const staleBefore = this.#now() - NETWORK.INPUT_STALE_MS;
         for (const member of this.#roster.members()) {
             if (member.connection === null || member.role !== PlayerRole.Player || member.spectatorEligible
-                || member.latestInput === null || member.lastInputSequence === null) continue;
+                || member.latestInput === null || member.lastInputSequence === null
+                || member.lastInputAt < staleBefore) continue;
             result.push(resolveInput(member.latestInput, member.playerId));
         }
         return result;
@@ -956,6 +979,13 @@ export class Room {
             return;
         }
 
+        // 경기 중에는 닫지 않는다. 경기 길이에는 따로 상한이 있고, 끝나면 여기로 돌아온다.
+        if (this.state === RoomState.Waiting && now - this.#activeAt >= NETWORK.ROOM_IDLE_CLOSE_MS) {
+            this.#broadcast({ type: 'error', payload: { requestId: null, code: ErrorCode.RoomClosed, retryable: false } });
+            this.close();
+            return;
+        }
+
         if (this.state === RoomState.Countdown && this.#countdownEndsAt !== null && now >= this.#countdownEndsAt) {
             const snapshot = this.#startSnapshot;
             if (snapshot === null) throw new Error('countdown has no locked start snapshot');
@@ -972,6 +1002,7 @@ export class Room {
             this.#resumeStarted = Object.freeze({ startTick: started.startTick, taggerId: started.taggerId });
             this.#broadcastCurrentGame({ type: 'game.started', payload: this.#resumeStarted });
             this.broadcastLobbyState();
+            this.#eliminateAbsent(snapshot);
         }
 
         if (this.state === RoomState.PostGame && this.#postGameEndsAt !== null && now >= this.#postGameEndsAt) {
@@ -987,6 +1018,23 @@ export class Room {
             this.#stateMachine.transition(RoomState.Waiting, now);
             this.broadcastLobbyState();
         }
+    }
+
+    /**
+     * 카운트다운 동안 끊긴 사람을 시작 직후에 탈락시킨다. 명단은 카운트다운 시작 때 고정되는데
+     * 그때는 세션이 없어 탈락시킬 곳이 없다. 두면 움직이지 않는 채로 살아남아 승리 인원을 차지한다.
+     * 유예 안에 돌아온 사람은 연결이 있으므로 해당하지 않는다.
+     */
+    #eliminateAbsent(snapshot: RoomStartSnapshot): void {
+        const absent: number[] = [];
+        for (const { playerId } of snapshot.players) {
+            const member = this.#roster.getByPlayerId(playerId);
+            if (member !== null && member.connection !== null) continue;
+            absent.push(playerId);
+            // 명단에서 이미 빠진 사람은 player.left가 나갔다.
+            if (member !== null) this.#markEliminatedMember(member, playerId);
+        }
+        if (absent.length > 0) this.#options.lifecycle.participantDisconnected(this.id, ...absent);
     }
 
     public close(): void {

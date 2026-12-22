@@ -261,8 +261,6 @@ export interface QualityPreset {
     smokeDotScale: number;
     /** 다크 모드 자기장 사선 패턴. 끄면 단색 위험지대 + 테두리만 남는다. */
     stormHatch: boolean;
-    /** 수풀/연막 재드로우 주기(프레임). 모양이 매 프레임 바뀌지 않으므로 건너뛰어도 티가 안 난다. */
-    ambientFrameSkip: number;
     dashRings: number;
     /** 광란 톱니 개수. `%2`로 안팎을 번갈아 찍으므로 반드시 짝수. */
     frenzyTeeth: number;
@@ -272,9 +270,9 @@ export interface QualityPreset {
 }
 
 export const QUALITY_PRESETS: Record<QualityLevel, QualityPreset> = {
-    low: { grassBlades: 0, smokeDotScale: 0, stormHatch: false, ambientFrameSkip: 6, dashRings: 1, frenzyTeeth: 8, exhaustDrops: 1, dashedLines: false },
-    medium: { grassBlades: 3, smokeDotScale: 1.6, stormHatch: true, ambientFrameSkip: 4, dashRings: 2, frenzyTeeth: 12, exhaustDrops: 2, dashedLines: true },
-    high: { grassBlades: GRASS.blades, smokeDotScale: 1, stormHatch: true, ambientFrameSkip: 3, dashRings: DASH_FX.rings, frenzyTeeth: FRENZY_FX.teeth, exhaustDrops: EXHAUST_FX.drops, dashedLines: true },
+    low: { grassBlades: 0, smokeDotScale: 0, stormHatch: false, dashRings: 1, frenzyTeeth: 8, exhaustDrops: 1, dashedLines: false },
+    medium: { grassBlades: 3, smokeDotScale: 1.6, stormHatch: true, dashRings: 2, frenzyTeeth: 12, exhaustDrops: 2, dashedLines: true },
+    high: { grassBlades: GRASS.blades, smokeDotScale: 1, stormHatch: true, dashRings: DASH_FX.rings, frenzyTeeth: FRENZY_FX.teeth, exhaustDrops: EXHAUST_FX.drops, dashedLines: true },
 };
 
 /**

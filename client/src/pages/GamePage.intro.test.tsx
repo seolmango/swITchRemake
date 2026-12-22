@@ -11,7 +11,7 @@ import { RoomState } from 'shared';
 const mocks = vi.hoisted(() => ({
     sendInput: vi.fn(),
     engine: {
-        whenReady: async () => undefined, map: { load: () => undefined }, setTrainingPads: () => undefined,
+        whenReady: async () => undefined, map: { load: () => undefined, setSmokeSchedule: () => undefined }, setTrainingPads: () => undefined,
         applySnapshot: () => ({ tick: 0 }), camera: { follow: () => undefined },
         playStartIntro: vi.fn(), endStartIntro: vi.fn(),
     },

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { gzipSync } from 'node:zlib';
 import { test } from 'node:test';
 
 import {
@@ -114,4 +115,13 @@ test('bad magic은 즉시 거부한다', async () => {
 
 test('chunk가 하나도 없으면 컨테이너를 만들지 않는다', async () => {
     await assert.rejects(buildReplayContainer(MANIFEST_BASE, [], nodeReplayCodec));
+});
+
+test('gzip은 이벤트 루프를 잡지 않고 동기 압축과 같은 바이트를 낸다', async () => {
+    const data = new Uint8Array(256 * 1024).map((_, index) => (index * 31) & 0xff);
+    let yielded = false;
+    setImmediate(() => { yielded = true; });
+    const compressed = await nodeReplayCodec.gzip(data);
+    assert.equal(yielded, true);
+    assert.deepEqual(Buffer.from(compressed), gzipSync(data));
 });

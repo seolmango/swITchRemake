@@ -174,6 +174,10 @@ async function main(): Promise<void> {
             socketBufferSoftLimitBytes: NETWORK.SOCKET_BUFFER_SOFT_LIMIT_BYTES,
             socketBufferHardLimitBytes: NETWORK.SOCKET_BUFFER_HARD_LIMIT_BYTES,
             socketBufferHardLimitGraceMs: NETWORK.SOCKET_BUFFER_HARD_LIMIT_GRACE_MS,
+            heartbeatIntervalMs: NETWORK.WS_PING_INTERVAL_MS,
+            heartbeatTimeoutMs: NETWORK.WS_IDLE_TIMEOUT_MS,
+            maxControlFramesPerWindow: NETWORK.MAX_CONTROL_FRAMES_PER_WINDOW,
+            controlFrameWindowMs: NETWORK.CONTROL_FRAME_WINDOW_MS,
         },
         connections,
         authenticator,
@@ -380,6 +384,8 @@ async function main(): Promise<void> {
         clearInterval(roomTimer);
         clearInterval(redisRetry);
         scheduler.stop();
+        // 방이 먼저 닫혔어도 리플레이 저장 중인 경기의 결과는 아직 outbox에 없다.
+        await lifecycle.settled();
         outbox.stop();
         // 마지막 결과까지 내보내고 나간다. 여기서 버리면 방금 끝난 경기의 전적이 사라진다.
         await outbox.flush().catch(() => undefined);

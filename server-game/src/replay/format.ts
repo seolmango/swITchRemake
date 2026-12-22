@@ -6,7 +6,8 @@
  */
 
 import { createHash } from 'node:crypto';
-import { createGunzip, gzipSync } from 'node:zlib';
+import { promisify } from 'node:util';
+import { createGunzip, gzip } from 'node:zlib';
 import {
     decodeChunk as decodeSharedChunk,
     ReplayDecodeError,
@@ -85,10 +86,13 @@ function replayCodecWithRawLimit(maxOutputBytes: number): ReplayCodec {
     };
 }
 
+const gzipAsync = promisify(gzip);
+
 /** `node:zlib`과 `node:crypto`로 만든 코덱. 압축 해제는 최종 전역 상한도 스트리밍으로 지킨다. */
 export const nodeReplayCodec: ReplayCodec = {
+    // 동기 압축은 저장 한 번에 모든 방의 루프를 수백 ms 멈춘다. 결과 바이트는 같다.
     async gzip(data) {
-        const out = gzipSync(data);
+        const out = await gzipAsync(data);
         return new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
     },
     async gunzip(data) {

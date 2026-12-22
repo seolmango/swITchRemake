@@ -3,6 +3,7 @@ import test from 'node:test';
 import * as bcrypt from 'bcrypt';
 import { BadRequestException, ConflictException, UnauthorizedException } from '@nestjs/common';
 import { UserService } from './user.service';
+import * as schema from '../database/schema';
 
 function createService(passwordHash: string, updateSucceeds = true) {
     const writes: { passwordHash: string }[] = [];
@@ -14,8 +15,10 @@ function createService(passwordHash: string, updateSucceeds = true) {
         assertOwnedActiveSession: async () => undefined,
         revokeOthers: async () => 2,
     };
+    const deleted: unknown[] = [];
     const tx = {
         ...transaction,
+        delete: (table: unknown) => ({ where: async () => { deleted.push(table); } }),
         update: () => ({
             set: (value: { passwordHash: string }) => {
                 writes.push(value);
@@ -37,7 +40,7 @@ function createService(passwordHash: string, updateSucceeds = true) {
         return { accessToken: 'next-access', refreshToken: 'next-refresh', nickname: 'Player' };
     } };
     const service = new UserService(db as never, {} as never, {} as never, sessions as never, {} as never, {} as never, {} as never, auth as never);
-    return { service, writes, sessions, tx, renewals };
+    return { service, writes, sessions, tx, renewals, deleted };
 }
 
 const sessionId = '11111111-1111-4111-8111-111111111111';
@@ -62,7 +65,7 @@ test('password changes reject a new password equal to the current password', asy
 });
 
 test('password changes update the hash and revoke other sessions', async () => {
-    const { service, writes, sessions, tx, renewals } = createService(await bcrypt.hash('Correct1', 4));
+    const { service, writes, sessions, tx, renewals, deleted } = createService(await bcrypt.hash('Correct1', 4));
     let revokeArguments: [number, string] | undefined;
     sessions.revokeOthers = async (userId: number, currentSessionId: string, receivedTx?: unknown) => {
         revokeArguments = [userId, currentSessionId];
@@ -79,6 +82,7 @@ test('password changes update the hash and revoke other sessions', async () => {
     assert.equal(await bcrypt.compare('Different1', writes[0]!.passwordHash), true);
     assert.equal(await bcrypt.compare('Correct1', writes[0]!.passwordHash), false);
     assert.deepEqual(revokeArguments, [1, sessionId]);
+    assert.deepEqual(deleted, [schema.trustedDevices]);
 });
 
 test('동시에 비밀번호가 바뀌면 다른 세션을 폐기하지 않고 409로 재시도를 요구한다', async () => {

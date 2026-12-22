@@ -63,7 +63,7 @@ describe('replay renderer initialization', () => {
         await act(async () => input.dispatchEvent(new Event('change', { bubbles: true })));
         expect(mocks.engineCallback).not.toBeNull();
         const engine = {
-            map: { load: vi.fn() },
+            map: { load: vi.fn(), setSmokeSchedule: vi.fn() },
             camera: { fitMap: vi.fn(), setZoom: vi.fn(), follow: vi.fn(), centerOn: vi.fn() },
             whenReady: vi.fn(async () => undefined), applySnapshot: vi.fn(), setSelf: vi.fn(),
         } as unknown as SwitchEngine;
@@ -85,7 +85,7 @@ describe('replay renderer initialization', () => {
         Object.defineProperty(input, 'files', { value: [new File(['test'], 'layout-test.swrp')] });
         await act(async () => input.dispatchEvent(new Event('change', { bubbles: true })));
         const engine = {
-            map: { load: vi.fn() },
+            map: { load: vi.fn(), setSmokeSchedule: vi.fn() },
             camera: { fitMap: vi.fn(), setZoom: vi.fn(), follow: vi.fn(), centerOn: vi.fn() },
             whenReady: vi.fn(async () => undefined), applySnapshot: vi.fn(), setSelf: vi.fn(),
         } as unknown as SwitchEngine;
@@ -96,6 +96,24 @@ describe('replay renderer initialization', () => {
         expect(clock()).toBe('1:00.0');
         await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home' })); });
         expect(clock()).toBe('0:00.0');
+    });
+
+    it('배속을 곱한 tick 속도로 엔진에 넘긴다', async () => {
+        await act(async () => root.render(<MemoryRouter><ReplayPage /></MemoryRouter>));
+        const input = container.querySelector<HTMLInputElement>('input[type=file]')!;
+        Object.defineProperty(input, 'files', { value: [new File(['test'], 'rate.swrp')] });
+        await act(async () => input.dispatchEvent(new Event('change', { bubbles: true })));
+        const applySnapshot = vi.fn();
+        const engine = {
+            map: { load: vi.fn(), setSmokeSchedule: vi.fn() },
+            camera: { fitMap: vi.fn(), setZoom: vi.fn(), follow: vi.fn(), centerOn: vi.fn() },
+            whenReady: vi.fn(async () => undefined), applySnapshot, setSelf: vi.fn(),
+        } as unknown as SwitchEngine;
+        await act(async () => mocks.engineCallback!(engine));
+        const double = [...container.querySelectorAll('button')].find((button) => button.textContent === '2×')!;
+        await act(async () => double.click());
+        await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'End' })); });
+        expect(applySnapshot).toHaveBeenLastCalledWith(expect.any(ArrayBuffer), 120);
     });
 
     it('전적의 바로 재생은 표로 파일을 받아 저장 없이 연다', async () => {

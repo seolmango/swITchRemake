@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { POW_BITS, RADIO_ROUND, buildRadioRound, buildSwitchRound, searchPow } from 'shared';
 import { HumanChallengePurpose } from './dto/human-challenge.dto';
-import { HumanChallengeService, LOGIN_CHALLENGE_AFTER_FAILURES, type IssuedHumanChallenge } from './human-challenge.service';
+import { HumanChallengeService, LOGIN_ATTEMPTS_PER_ACCOUNT, LOGIN_CHALLENGE_AFTER_FAILURES, type IssuedHumanChallenge } from './human-challenge.service';
 
 class FakeRedis {
     readonly values = new Map<string, string>();
@@ -21,6 +21,7 @@ class FakeRedis {
         this.values.set(key, String(next));
         return next;
     }
+    async ttlMilliseconds(): Promise<number> { return 60_000; }
 }
 
 const security = {
@@ -185,4 +186,20 @@ test('로그인은 매번 증명이 필요하고, 계정 실패가 쌓이면 IP�
     assert.equal(calm.round, null);
     const proof = await service.verify(calm.challengeToken, charge(calm), undefined, '192.0.2.78');
     await service.assertLoginAllowed(email, '192.0.2.78', proof.proofToken);
+});
+
+test('로그인의 계정 전체 상한은 증명을 낸 시도만 센다', async () => {
+    const service = setup();
+    const email = 'ceiling@example.com';
+    const attempt = async (index: number) => {
+        const ip = `198.51.100.${index}`;
+        const issued = await service.issue(HumanChallengePurpose.LOGIN, email, ip);
+        const proof = await service.verify(issued.challengeToken, charge(issued), undefined, ip);
+        await service.assertLoginAllowed(email, ip, proof.proofToken);
+    };
+    for (let count = 0; count < LOGIN_ATTEMPTS_PER_ACCOUNT * 3; count++) {
+        await assert.rejects(service.assertLoginAllowed(email, '203.0.113.66', 'forged'), (error) => errorCode(error) === 'HUMAN_CHALLENGE_REQUIRED');
+    }
+    for (let index = 0; index < LOGIN_ATTEMPTS_PER_ACCOUNT; index++) await attempt(index);
+    await assert.rejects(attempt(LOGIN_ATTEMPTS_PER_ACCOUNT), (error: any) => error?.getStatus() === 429);
 });
