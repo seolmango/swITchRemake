@@ -60,6 +60,18 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
         }
     }
 
+    /** `KEYS`와 달리 Redis를 멈추지 않고 훑는다. 같은 키가 두 번 나올 수 있어 중복을 걷어 낸다. */
+    async scanKeys(pattern: string): Promise<string[]> {
+        const found = new Set<string>();
+        let cursor = '0';
+        do {
+            const [next, keys] = await this.client.scan(cursor, 'MATCH', pattern, 'COUNT', 200);
+            for (const key of keys) found.add(key);
+            cursor = next;
+        } while (cursor !== '0');
+        return [...found];
+    }
+
     async get(key: string): Promise<string | null> {
         return await this.client.get(key);
     }

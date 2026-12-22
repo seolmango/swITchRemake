@@ -23,7 +23,10 @@ function harness(options: {
     liveServers?: string[];
     execute?: (text: string, index: number) => Record<string, unknown>[];
     deleteReplay?: () => Promise<boolean>;
+    values?: Map<string, string>;
+    scanFails?: boolean;
 } = {}) {
+    const values = options.values ?? new Map<string, string>();
     const queries: SQL[] = [];
     const replayRequests: Array<{ serverId: string; payload: Record<string, unknown> }> = [];
     let releases = 0;
@@ -34,9 +37,19 @@ function harness(options: {
         },
     };
     const redis = {
-        setIfAbsent: async () => options.lock ?? true,
+        setIfAbsent: async (key: string, value: string) => {
+            if (key.endsWith(':retention:leader')) return options.lock ?? true;
+            if (values.has(key)) return false;
+            values.set(key, value);
+            return true;
+        },
         compareAndDelete: async () => { releases += 1; return true; },
         sortedSetMembers: async () => options.liveServers ?? [],
+        scanKeys: async (pattern: string) => {
+            if (options.scanFails) throw new Error('redis down');
+            return [...values.keys()].filter((key) => key.startsWith(pattern.slice(0, -1)));
+        },
+        get: async (key: string) => values.get(key) ?? null,
     };
     const rooms = {
         requestReplayDeletion: async (serverId: string, payload: Record<string, unknown>) => {
@@ -241,4 +254,48 @@ test('audit migration attaches the append-only trigger with only retention excep
     assert.match(auditTriggerMigration, /current_setting\('switch\.audit_retention', true\) = 'on'/);
     assert.match(auditTriggerMigration, /if tg_op = 'delete' then return old/);
     assert.match(auditTriggerMigration, /if tg_op = 'update'.*old\.ip_encrypted is not null.*new\.ip_encrypted is null.*raise exception 'admin_audit_log is append only'/);
+});
+
+const unplayedRows = (text: string) => text.includes('match.started_at is null') ? [{ id: 'old-match' }] : [];
+const isUnplayedDelete = (query: SQL) => /with candidates.*match\.started_at is null.*delete from matches match/.test(queryText(query));
+
+test('치르지 않은 경기는 결과·시작·종료가 모두 없고 기간이 지난 것만, 방이 한 시간 넘게 없을 때 지운다', async () => {
+    const state = harness({ execute: unplayedRows });
+    const first = new Date('2026-08-29T00:00:00Z');
+    await state.service.runOnce(first);
+    await state.service.runOnce(new Date(first.getTime() + 59 * 60_000));
+    assert.equal(state.queries.some(isUnplayedDelete), false, '처음 본 뒤 한 시간 안에는 지우지 않는다');
+
+    await state.service.runOnce(new Date(first.getTime() + 60 * 60_000));
+    const remove = state.queries.find(isUnplayedDelete)!;
+    const text = queryText(remove);
+    assert.match(text, /match\.result_recorded_at is null and match\.ended_at is null and match\.started_at is null/);
+    assert.match(text, /match\.created_at < \$1::timestamptz/);
+    assert.match(text, /from moderation_cases moderation_case/);
+    assert.match(text, /from replays replay/);
+    assert.match(text, /limit 200 for update of match skip locked/);
+    assert.equal(dialect.sqlToQuery(remove).params[0], '2026-07-30T01:00:00.000Z');
+});
+
+test('살아 있는 방의 id와 그 방이 들고 있는 경기 id는 후보에서 뺀다', async () => {
+    const values = new Map([[
+        `${process.env.APP_ENV ?? 'dev'}:room:room-live`,
+        JSON.stringify({ matchId: 'current-match', pendingMatchId: 'next-match' }),
+    ]]);
+    const state = harness({ values });
+    await state.service.runOnce();
+    const select = state.queries.find((query) => queryText(query).includes('match.started_at is null'))!;
+    const compiled = dialect.sqlToQuery(select);
+    assert.match(queryText(select), /match\.room_id not in/);
+    assert.match(queryText(select), /match\.match_id::text not in/);
+    assert.ok(compiled.params.includes('["room-live"]'));
+    assert.ok(compiled.params.includes('["current-match","next-match"]'));
+});
+
+test('방 목록을 못 읽으면 치르지 않은 경기는 건드리지 않고 나머지 정리는 계속한다', async () => {
+    const state = harness({ scanFails: true });
+    await state.service.runOnce();
+    const queries = state.queries.map(queryText);
+    assert.equal(queries.some((query) => query.includes('match.started_at is null')), false);
+    assert.ok(queries.some((query) => query.includes('delete from sessions')));
 });

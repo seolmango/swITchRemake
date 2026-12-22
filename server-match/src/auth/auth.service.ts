@@ -190,6 +190,8 @@ export class AuthService {
                     updatedAt: new Date(),
                 }).where(eq(schema.users.id, user.id));
                 await this.sessionService.revokeAll(user.id, tx);
+                // 남겨 두면 예전에 2차 인증을 통과한 기기가 새 비밀번호에서도 2차를 건너뛴다.
+                await tx.delete(schema.trustedDevices).where(eq(schema.trustedDevices.userId, user.id));
             });
             // 없는 계정에도 코드는 소모한다. 코드 수명이 가입 여부를 드러내면 안 된다.
             await commitVerificationCodeClaim(this.redisService, claim);

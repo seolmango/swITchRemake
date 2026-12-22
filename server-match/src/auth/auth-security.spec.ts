@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { HttpException, HttpStatus, UnauthorizedException } from '@nestjs/common';
 import * as bcrypt from 'bcrypt';
+import * as schema from '../database/schema';
 import { AuthService, passwordHashForComparison } from './auth.service';
 
 test('없는 이메일도 실제 dummy bcrypt 해시를 비교 대상으로 쓴다', async () => {
@@ -55,6 +56,10 @@ test('비밀번호 복구는 사용자 잠금, 해시·epoch 갱신, 전체 세�
             assert.ok('securityEpoch' in values);
             events.push('update-user');
         } }) }),
+        delete: (table: unknown) => ({ where: async () => {
+            assert.equal(table, schema.trustedDevices);
+            events.push('delete-trusted-devices');
+        } }),
     };
     const db = {
         select: () => ({ from: () => ({ where: async () => [{ id: 7, accountStatus: 'ACTIVE' }] }) }),
@@ -92,7 +97,7 @@ test('비밀번호 복구는 사용자 잠금, 해시·epoch 갱신, 전체 세�
         await service.resetPassword({ email: 'user@example.com', code: '123456', newPassword: 'Newpass1!' }),
         { reset: true },
     );
-    assert.deepEqual(events, ['authorize-mfa', 'begin', 'lock-user', 'assert-mfa-under-lock', 'update-user', 'revoke-all', 'commit']);
+    assert.deepEqual(events, ['authorize-mfa', 'begin', 'lock-user', 'assert-mfa-under-lock', 'update-user', 'revoke-all', 'delete-trusted-devices', 'commit']);
 });
 
 test('2차 인증 계정의 비밀번호 복구는 2차 확인 전에는 갱신 트랜잭션에 들어가지 않고 메일 코드를 돌려놓는다', async () => {

@@ -16,6 +16,12 @@ import * as schema from '../database/schema';
 /** 비밀번호 변경처럼 세션 쓰기를 다른 변경과 원자적으로 묶을 때 공유하는 트랜잭션 핸들. */
 export type SessionTransaction = Parameters<Parameters<PostgresJsDatabase<typeof schema>['transaction']>[0]>[0];
 
+/** 회전·제재와 같은 순서(사용자 행 다음 세션 행)로 잠근다. */
+async function lockUser(database: SessionTransaction, userId: number): Promise<void> {
+    await database.select({ id: schema.users.id }).from(schema.users)
+        .where(eq(schema.users.id, userId)).for('update');
+}
+
 @Injectable()
 export class SessionService implements OnModuleInit, OnModuleDestroy {
     private readonly ipRetentionDays: number;
@@ -65,27 +71,33 @@ export class SessionService implements OnModuleInit, OnModuleDestroy {
     }
 
     async revoke(userId: number, sessionId: string): Promise<void> {
-        const now = new Date();
-        const [revoked] = await this.db.update(schema.sessions).set({
-            revokedAt: now,
-        }).where(and(
-            eq(schema.sessions.id, sessionId),
-            eq(schema.sessions.userId, userId),
-            isNull(schema.sessions.revokedAt),
-            gt(schema.sessions.expiresAt, now),
-        )).returning({ id: schema.sessions.id });
-
-        if (!revoked) {
-            throw new NotFoundException('Session not found');
-        }
+        if (!await this.revokeFamily(userId, sessionId)) throw new NotFoundException('Session not found');
     }
 
     async revokeCurrent(userId: number, sessionId: string): Promise<void> {
-        await this.db.update(schema.sessions).set({ revokedAt: new Date() }).where(and(
-            eq(schema.sessions.id, sessionId),
-            eq(schema.sessions.userId, userId),
-            isNull(schema.sessions.revokedAt),
-        ));
+        await this.revokeFamily(userId, sessionId);
+    }
+
+    /**
+     * 그 세션의 로그인 계보 전체를 끊는다. 회전은 같은 계보에 새 행을 넣으므로, 행 하나만
+     * 끊으면 방금 회전한 후계가 살아남는다.
+     */
+    private async revokeFamily(userId: number, sessionId: string): Promise<boolean> {
+        return this.db.transaction(async (tx) => {
+            await lockUser(tx, userId);
+            const [session] = await tx.select({ familyId: schema.sessions.familyId })
+                .from(schema.sessions)
+                .where(and(eq(schema.sessions.id, sessionId), eq(schema.sessions.userId, userId)));
+            if (!session) return false;
+            const now = new Date();
+            const revoked = await tx.update(schema.sessions).set({ revokedAt: now }).where(and(
+                eq(schema.sessions.userId, userId),
+                eq(schema.sessions.familyId, session.familyId),
+                isNull(schema.sessions.revokedAt),
+                gt(schema.sessions.expiresAt, now),
+            )).returning({ id: schema.sessions.id });
+            return revoked.length > 0;
+        });
     }
 
     async revokeOthers(
@@ -94,6 +106,8 @@ export class SessionService implements OnModuleInit, OnModuleDestroy {
         tx?: SessionTransaction,
     ): Promise<number> {
         const run = async (database: SessionTransaction): Promise<number> => {
+            // 진행 중인 회전이 끝난 뒤에 UPDATE를 시작해야 후계 세션이 보인다.
+            await lockUser(database, userId);
             const revoked = await database.update(schema.sessions).set({
                 revokedAt: new Date(),
             }).where(and(

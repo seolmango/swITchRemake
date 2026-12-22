@@ -30,6 +30,11 @@ interface IdRow extends Record<string, unknown> {
 const DELETE_BATCH = 40;
 /** 이만큼 연속으로 실패하면 이번 회차는 접는다. 실패는 대개 한 건이 아니라 상태다. */
 const MAX_CONSECUTIVE_DELETE_FAILURES = 3;
+/**
+ * 치르지 않은 경기의 방이 이만큼 사이를 두고 두 번 다 없어야 지운다. 방 목록은 Redis의 짧은 TTL
+ * 키라 Redis나 인게임 서버가 잠깐 끊기면 살아 있는 방도 한 번은 안 보일 수 있다.
+ */
+const ROOM_ABSENCE_GRACE_MS = 60 * 60 * 1000;
 
 function daysAgo(now: Date, days: number): string {
     return new Date(now.getTime() - days * 24 * 60 * 60 * 1000).toISOString();
@@ -89,19 +94,25 @@ export class RetentionService implements OnModuleInit, OnModuleDestroy {
             const replayResult = await this.deleteReplayFiles();
             const moderationCasesDeleted = await this.deleteExpiredModerationCases(now);
             const matchesDeleted = await this.deleteExpiredMatches(now);
+            const unplayedDeleted = await this.deleteUnplayedMatches(now).catch((error: unknown) => {
+                // 방 목록을 못 읽으면 아무것도 지우지 않는다. 나머지 정리는 계속한다.
+                this.logger.error('치르지 않은 경기 정리 실패', error);
+                return 0;
+            });
             const sessionsDeleted = await this.deleteExpiredSessions(now);
             const authSecurityEventsDeleted = await this.deleteExpiredAuthSecurityEvents(now);
             const auditIpsScrubbed = await this.scrubExpiredAuditIps(now);
             const auditLogsDeleted = await this.deleteExpiredAuditLogs(now);
             const sanctionHmacsDeleted = await this.deleteExpiredSanctionEmailHmacs(now);
             const sanctionsDeleted = await this.deleteExpiredSanctions(now);
-            if (marked > 0 || replayResult.attempted > 0 || matchesDeleted > 0 || sessionsDeleted > 0
+            if (marked > 0 || unplayedDeleted > 0 || replayResult.attempted > 0 || matchesDeleted > 0 || sessionsDeleted > 0
                 || moderationCasesDeleted > 0 || authSecurityEventsDeleted > 0
                 || auditIpsScrubbed > 0 || auditLogsDeleted > 0 || sanctionHmacsDeleted > 0
                 || sanctionsDeleted > 0) {
                 this.logger.log(
                     `Retention marked=${marked} replayDeleted=${replayResult.deleted} `
                     + `replayFailed=${replayResult.attempted - replayResult.deleted} matchesDeleted=${matchesDeleted} `
+                    + `unplayedDeleted=${unplayedDeleted} `
                     + `moderationCasesDeleted=${moderationCasesDeleted} sessionsDeleted=${sessionsDeleted} `
                     + `authSecurityEventsDeleted=${authSecurityEventsDeleted} auditIpsScrubbed=${auditIpsScrubbed} `
                     + `auditLogsDeleted=${auditLogsDeleted} sanctionHmacsDeleted=${sanctionHmacsDeleted} `
@@ -262,6 +273,78 @@ export class RetentionService implements OnModuleInit, OnModuleDestroy {
                       WHERE replay.match_id = match.match_id
                   )
                 ORDER BY match.ended_at, match.match_id
+                LIMIT 200
+                FOR UPDATE OF match SKIP LOCKED
+            )
+            DELETE FROM matches match
+            USING candidates candidate
+            WHERE match.match_id = candidate.match_id
+            RETURNING match.match_id AS id
+        `);
+        return rows.length;
+    }
+
+    /**
+     * 발급만 되고 치르지 않은 경기(결과가 없으면 `ended_at`도 없어 위의 정리에 안 걸린다).
+     *
+     * 대기실은 수명 제한이 없어서, 오래 열린 방은 만든 지 `matchDays`가 넘은 경기 id를 다음 경기에
+     * 쓸 수 있다. 그 행을 지우면 그 경기 결과가 거절되고 아무도 더 들어올 수 없다. 그래서 살아 있는
+     * 방의 것은 방 id와 경기 id 양쪽으로 빼고, 없어진 방도 유예를 두고 한 번 더 확인한 뒤 지운다.
+     */
+    private async deleteUnplayedMatches(now: Date): Promise<number> {
+        const roomPrefix = this.keys.room('');
+        const roomIds: string[] = [];
+        const matchIds: string[] = [];
+        for (const key of await this.redis.scanKeys(`${roomPrefix}*`)) {
+            const raw = await this.redis.get(key);
+            if (raw === null) continue;
+            roomIds.push(key.slice(roomPrefix.length));
+            try {
+                const room = JSON.parse(raw) as { matchId?: unknown; pendingMatchId?: unknown };
+                for (const id of [room.matchId, room.pendingMatchId]) {
+                    if (typeof id === 'string') matchIds.push(id);
+                }
+            } catch { /* 방 id만으로도 그 방의 행은 빠진다 */ }
+        }
+
+        const unplayed = sql`
+            match.result_recorded_at IS NULL
+            AND match.ended_at IS NULL
+            AND match.started_at IS NULL
+            AND match.created_at < ${daysAgo(now, this.settings.matchDays)}::timestamptz
+            AND (match.room_id IS NULL
+                OR match.room_id NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(roomIds)}::jsonb)))
+            AND match.match_id::text NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(matchIds)}::jsonb))
+            AND NOT EXISTS (
+                SELECT 1 FROM moderation_cases moderation_case WHERE moderation_case.match_id = match.match_id
+            )
+            AND NOT EXISTS (
+                SELECT 1 FROM replays replay WHERE replay.match_id = match.match_id
+            )`;
+        const candidates = await this.db.execute<IdRow>(sql`
+            SELECT match.match_id AS id
+            FROM matches match
+            WHERE ${unplayed}
+            ORDER BY match.created_at, match.match_id
+            LIMIT 200
+        `);
+
+        const markerTtlSeconds = Math.max(2 * ROOM_ABSENCE_GRACE_MS / 1000, this.settings.intervalMinutes * 180);
+        const due: string[] = [];
+        for (const { id } of candidates) {
+            const marker = `${process.env.APP_ENV ?? 'dev'}:retention:unplayed:${id}`;
+            const firstSeen = await this.redis.get(marker);
+            if (firstSeen === null) await this.redis.setIfAbsent(marker, String(now.getTime()), markerTtlSeconds);
+            else if (now.getTime() - Number(firstSeen) >= ROOM_ABSENCE_GRACE_MS) due.push(id);
+        }
+        if (due.length === 0) return 0;
+
+        const rows = await this.db.execute<IdRow>(sql`
+            WITH candidates AS (
+                SELECT match.match_id
+                FROM matches match
+                WHERE ${unplayed}
+                  AND match.match_id::text IN (SELECT jsonb_array_elements_text(${JSON.stringify(due)}::jsonb))
                 LIMIT 200
                 FOR UPDATE OF match SKIP LOCKED
             )

@@ -10,6 +10,7 @@ import {
     makeKeys,
     verifyPow,
 } from 'shared';
+import { RATE_LIMIT_RELAXED_FACTOR, rateLimitRelaxed } from '../ratelimiter.guard';
 import { RedisService } from '../redis/redis.service';
 import { SessionSecurityService } from '../session/session-security.service';
 import { HumanChallengePurpose } from './dto/human-challenge.dto';
@@ -57,6 +58,9 @@ interface StoredProof {
     contextHash: string;
 }
 
+/** 한 계정의 로그인 시도 상한. 증명을 받은 시도만 세므로, 푸는 비용 없이는 남을 잠글 수 없다. */
+export const LOGIN_ATTEMPTS_PER_ACCOUNT = 30;
+const LOGIN_ATTEMPT_WINDOW_SECONDS = 60;
 const CHALLENGE_TTL_SECONDS = 120;
 const PROOF_TTL_SECONDS = 180;
 const LOGIN_FAILURE_TTL_SECONDS = 15 * 60;
@@ -226,6 +230,15 @@ export class HumanChallengeService {
     /** 로그인은 시도마다 증명이 필요하다. 장면까지 요구할지는 발급 시점에 위험도로 정한다. */
     async assertLoginAllowed(email: string, ip: string, proofToken?: string): Promise<void> {
         await this.consumeProof(proofToken, HumanChallengePurpose.LOGIN, email, ip);
+        const key = this.keys.operation(`login-attempts:${this.subjectHash(email)}`);
+        const attempts = await this.redis.incrementWithTtl(key, LOGIN_ATTEMPT_WINDOW_SECONDS);
+        if (attempts > LOGIN_ATTEMPTS_PER_ACCOUNT * (rateLimitRelaxed() ? RATE_LIMIT_RELAXED_FACTOR : 1)) {
+            throw new HttpException({
+                statusCode: HttpStatus.TOO_MANY_REQUESTS,
+                message: 'Too many requests',
+                retryAfterMs: Math.max(0, await this.redis.ttlMilliseconds(key)),
+            }, HttpStatus.TOO_MANY_REQUESTS);
+        }
     }
 
     /**

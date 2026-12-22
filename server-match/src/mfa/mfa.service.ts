@@ -34,6 +34,13 @@ import type { LoginMfaAuthorization, MfaAuthorization, MfaMethod } from './mfa.t
 const LOGIN_CHALLENGE_TTL_SECONDS = 5 * 60;
 const LOGIN_CHALLENGE_CLAIM_TTL_SECONDS = 30;
 const TOTP_SETUP_TTL_SECONDS = 10 * 60;
+/**
+ * 계정당 24시간 TOTP 실패 상한. 분당 버킷만으로는 하루 수천 번을 맞혀 볼 수 있다.
+ * 잠겨도 백업 코드는 통한다. 비밀번호 재설정은 비밀번호 없이(메일함만으로) 닿는 경로라
+ * 따로 센다 — 함께 세면 메일함만 가진 사람이 주인의 로그인 2차 수단을 잠글 수 있다.
+ */
+export const MAX_TOTP_FAILURES = 20;
+const TOTP_FAILURE_WINDOW_SECONDS = 24 * 60 * 60;
 const BACKUP_CODE_COUNT = 10;
 const BACKUP_CODE_BCRYPT_ROUNDS = 10;
 const BACKUP_CODE_PATTERN = /^[0-9A-F]{8}(?:-[A-Z2-7]{4}){4}$/;
@@ -506,6 +513,15 @@ export class MfaService {
         }
 
         if (!setting.encryptedSecret) throw invalidFactor();
+        // 맞혀 보기 전에 먼저 센다. 동시에 쏟아부어도 상한을 넘지 못한다. 맞히면 지운다.
+        const failureKey = `auth:mfa-totp-fail:${emailPurpose === MFA_EMAIL_PURPOSE.RESET_PASSWORD ? 'reset:' : ''}${userId}`;
+        if (await this.redis.incrementWithTtl(failureKey, TOTP_FAILURE_WINDOW_SECONDS) > MAX_TOTP_FAILURES) {
+            throw new HttpException({
+                statusCode: HttpStatus.TOO_MANY_REQUESTS,
+                message: 'Too many requests',
+                retryAfterMs: Math.max(0, await this.redis.ttlMilliseconds(failureKey)),
+            }, HttpStatus.TOO_MANY_REQUESTS);
+        }
         const secret = this.security.decryptTotpSecret(setting.encryptedSecret);
         const step = matchingTotpStep(secret, suppliedCode);
         if (step === null) throw invalidFactor();
@@ -520,6 +536,8 @@ export class MfaService {
             or(isNull(schema.mfaSettings.lastTotpStep), lt(schema.mfaSettings.lastTotpStep, step)),
         )).returning({ userId: schema.mfaSettings.userId });
         if (!consumed) throw invalidFactor();
+        // 코드는 이미 소비됐다. 카운터를 못 지웠다고 성공한 인증을 실패시키지 않는다.
+        await this.redis.del(failureKey).catch(() => undefined);
         return { kind: 'verified', method: setting.method };
     }
 

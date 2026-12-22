@@ -7,7 +7,7 @@ import * as bcrypt from 'bcrypt';
 import * as schema from '../database/schema';
 import { auditContext } from '../admin/audit-log';
 import { MfaSecurityService, totpAtStep } from './mfa-security.service';
-import { MfaService } from './mfa.service';
+import { MAX_TOTP_FAILURES, MfaService } from './mfa.service';
 
 class ChallengeRedis {
     readonly values = new Map<string, string>();
@@ -15,6 +15,12 @@ class ChallengeRedis {
     async set(key: string, value: string): Promise<void> { this.values.set(key, value); }
     async get(key: string): Promise<string | null> { return this.values.get(key) ?? null; }
     async del(key: string): Promise<void> { this.values.delete(key); }
+    async incrementWithTtl(key: string): Promise<number> {
+        const next = Number(this.values.get(key) ?? '0') + 1;
+        this.values.set(key, String(next));
+        return next;
+    }
+    async ttlMilliseconds(): Promise<number> { return 60_000; }
     async compareAndClaim(key: string, expected: string, claimKey: string, claimValue: string): Promise<number> {
         if (this.values.get(key) !== expected || this.values.has(claimKey)) return -1;
         this.values.delete(key);
@@ -122,7 +128,7 @@ test('OTP 사용자의 비밀번호 재설정은 메일을 보내거나 메일 �
     };
     const service = new MfaService(
         db as never,
-        {} as never,
+        new ChallengeRedis() as never,
         { sendMfaCodeEmail: async () => { mailCalls += 1; return true; } } as never,
         mfaSecurity,
         {} as never,
@@ -142,7 +148,7 @@ test('끄기·백업 코드 재발급·신뢰 기기 해제는 올바른 2차 �
         update: () => ({ set: () => ({ where: () => ({ returning: async () => [] }) }) }),
         transaction: async () => { transactions += 1; },
     };
-    const service = new MfaService(db as never, {} as never, {} as never, mfaSecurity, {} as never, config);
+    const service = new MfaService(db as never, new ChallengeRedis() as never, {} as never, mfaSecurity, {} as never, config);
     await assert.rejects(service.disable(7, '000000', auditContext()), /Invalid or expired/);
     await assert.rejects(service.regenerateBackupCodes(7, '000000', auditContext()), /Invalid or expired/);
     await assert.rejects(service.revokeTrustedDevice(7, '11111111-1111-4111-8111-111111111111', '000000', undefined, auditContext()), /Invalid or expired/);
@@ -226,4 +232,35 @@ test('메일 2차 인증을 켜면 백업 코드는 한 번 반환되고 DB에�
         assert.equal(await bcrypt.compare(result.backupCodes[index]!, backupRows[index]!.codeHash), true);
     }
     assert.equal(auditRow!.action, 'MFA_ENABLED');
+});
+
+test('TOTP를 계속 틀리면 맞는 코드도 거절하고, 백업 코드는 통하며, 재설정 경로는 따로 센다', async () => {
+    const mfaSecurity = security();
+    const secret = mfaSecurity.generateTotpSecret();
+    const encryptedSecret = mfaSecurity.encryptTotpSecret(secret);
+    const backup = 'A1B2C3D4-ABCD-EFGH-IJKL-MNOP';
+    const codeHash = await bcrypt.hash(backup, 4);
+    const db = {
+        select: () => ({ from: (table: unknown) => ({ where: async () => table === schema.mfaSettings
+            ? [{ method: 'totp', encryptedSecret }]
+            : table === schema.mfaBackupCodes ? [{ id: 'backup-1', codeHash }] : [] }) }),
+        update: () => ({ set: () => ({ where: () => ({ returning: async () => [{ userId: 7, id: 'backup-1' }] }) }) }),
+    };
+    const redis = new ChallengeRedis();
+    const service = new MfaService(db as never, redis as never, {} as never, mfaSecurity, {} as never, config);
+    const valid = () => totpAtStep(secret, Math.floor(Date.now() / 30_000));
+    // 앞뒤 시간 칸의 코드와 겹치지 않는 틀린 코드.
+    const now = Math.floor(Date.now() / 30_000);
+    const live = [-2, -1, 0, 1, 2].map((offset) => totpAtStep(secret, now + offset));
+    const wrong = ['000000', '111111', '222222', '333333', '444444', '555555'].find((code) => !live.includes(code))!;
+    const fail = (run: Promise<unknown>) => assert.rejects(run, (error: any) => error?.response?.code === 'INVALID_SECOND_FACTOR');
+
+    // 성공하면 처음부터 다시 센다.
+    for (let count = 0; count < MAX_TOTP_FAILURES - 1; count++) await fail(service.authorizeStepUp(7, wrong));
+    await service.authorizeStepUp(7, valid());
+    for (let count = 0; count < MAX_TOTP_FAILURES; count++) await fail(service.authorizeStepUp(7, wrong));
+
+    await assert.rejects(service.authorizeStepUp(7, valid()), (error: any) => error?.getStatus() === 429);
+    assert.deepEqual(await service.authorizeStepUp(7, backup), { kind: 'verified', method: 'totp' });
+    assert.deepEqual(await service.authorizePasswordReset(7, valid()), { kind: 'verified', method: 'totp' });
 });
