@@ -10,6 +10,7 @@ const { makeKeys } = require('shared');
 const root = path.resolve(__dirname, '..', '..');
 const gameEntry = path.join(root, 'server-game/dist/main.js');
 const supervisorEntry = path.join(root, 'server-supervisor/dist/main.js');
+const SETTLE_MS = 45_000;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 function guard() {
     if (process.platform !== 'linux' || !fs.existsSync('/.dockerenv')
@@ -71,7 +72,28 @@ async function watchdog(recordPath) {
     const record = JSON.parse(fs.readFileSync(recordPath, 'utf8'));
     resume(record.targets);
 }
+/**
+ * Right after the Redis outage check the supervisor may briefly run a second worker and drain it again,
+ * which takes longer than one cooldown. Wait here, before the pause budget starts and nothing is stopped.
+ */
+async function settle() {
+    const redis = new Redis({ host: 'redis', password: process.env.REDIS_PASSWORD,
+        maxRetriesPerRequest: 1, connectTimeout: 2_000, commandTimeout: 2_000 });
+    redis.on('error', () => undefined);
+    const keys = makeKeys('audit');
+    const deadline = Date.now() + SETTLE_MS;
+    try {
+        while (Date.now() < deadline) {
+            const alive = await redis.zrange(keys.gameServersAlive(), 0, -1).catch(() => []);
+            const only = children();
+            if (only.length === 1 && alive.includes(only[0].serverId)) return;
+            await sleep(500);
+        }
+        throw new Error(`Workers did not settle to one within ${SETTLE_MS / 1000}s (now ${children().length})`);
+    } finally { redis.disconnect(); }
+}
 async function main() {
+    await settle();
     const startedAt = Date.now();
     const activeDeadline = startedAt + 42_000;
     const recordPath = `/tmp/audit-stalled-${randomUUID()}.json`;
@@ -178,6 +200,6 @@ async function main() {
     console.log(JSON.stringify({ stalledWorkerProbe: true, passed: true, evidence, elapsedMs: Date.now() - startedAt }));
 }
 guard();
-(process.argv[2] === '--watchdog' ? watchdog(process.argv[3]) : main()).catch(() => {
-    console.error(JSON.stringify({ stalledWorkerProbe: true, passed: false })); process.exitCode = 1;
+(process.argv[2] === '--watchdog' ? watchdog(process.argv[3]) : main()).catch(error => {
+    console.error(JSON.stringify({ stalledWorkerProbe: true, passed: false, reason: String(error?.message).slice(0, 200) })); process.exitCode = 1;
 });

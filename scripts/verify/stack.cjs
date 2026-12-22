@@ -254,7 +254,7 @@ function keepBrowserSummary(label) {
 function stalledWorker() {
     // The probe independently validates idle audit-only PID identities and has a detached resume watchdog.
     compose(['cp', 'scripts/verify/stalled-worker.cjs', 'cluster:/app/scripts/verify/stalled-worker.cjs'], { timeoutMs: 15_000 });
-    const result = compose(['exec', '-T', 'cluster', 'node', 'scripts/verify/stalled-worker.cjs'], { allowFailure: true, timeoutMs: 65_000 });
+    const result = compose(['exec', '-T', 'cluster', 'node', 'scripts/verify/stalled-worker.cjs'], { allowFailure: true, timeoutMs: 110_000 });
     collect();
     if (result.status !== 0) throw new Error('Audit stalled worker process-cap probe failed');
 }
