@@ -49,6 +49,13 @@ const JOIN_RATE_LIMIT = 30;
 const JOIN_IP_RATE_LIMIT = JOIN_RATE_LIMIT * 4;
 const JOIN_RATE_WINDOW_SECONDS = 60;
 const REJOIN_COOLDOWN_SECONDS = 60;
+/*
+ * 방 비밀번호는 짧아서 분당 요청 제한만으로는 몇 시간이면 다 맞혀 본다. 틀린 답만 센다.
+ * IP별 상한이 방 상한보다 낮아서, 한 곳에서 혼자 방을 잠글 수는 없다.
+ */
+const ROOM_PASSWORD_WRONG_LIMIT = 30;
+const ROOM_PASSWORD_WRONG_IP_LIMIT = 10;
+const ROOM_PASSWORD_WINDOW_SECONDS = 10 * 60;
 const ROOM_LIST_PAGE_SIZE = 6;
 /**
  * 자기 전용 응답 stream을 살려 두는 시간. 읽기 루프가 한 바퀴(최대 1초)마다 갱신한다.
@@ -299,10 +306,14 @@ export class RoomsService implements OnModuleInit, OnModuleDestroy {
 
         let assignedMatchId: string | null = null;
         try {
-            assignedMatchId = await this.results.addAssignmentByRoom(roomId, actor);
-            if (!assignedMatchId) {
+            // 자리 청구 뒤에 본다. 이미 방에 있는 사람은 위에서 돌아갔다.
+            if (room.hasPassword) await this.assertPasswordOpen(roomId, clientIp!);
+            const assignment = await this.results.addAssignmentByRoom(roomId, actor);
+            if (!assignment) {
                 throw new ServiceUnavailableException({ code: 'MATCH_ASSIGNMENT_UNAVAILABLE', retryable: true });
             }
+            // 이 요청이 만든 배정만 되돌린다.
+            if (assignment.inserted) assignedMatchId = assignment.matchId;
             const reply = await this.sendCommand<SeatGrant>(room.serverId, {
                 v: CONTROL_VERSION,
                 requestId,
@@ -320,8 +331,11 @@ export class RoomsService implements OnModuleInit, OnModuleDestroy {
             });
             if (!reply.ok || !reply.payload) {
                 await this.redis.compareAndDelete(this.keys.userActiveRoom(actor.id), claim);
-                await this.results.removeAssignment(assignedMatchId, actor.id);
+                if (assignedMatchId) await this.results.removeAssignment(assignedMatchId, actor.id);
                 assignedMatchId = null;
+                if (reply.code === ControlErrorCode.BadPassword && password?.length) {
+                    await this.recordWrongPassword(roomId, clientIp!);
+                }
                 this.throwControlError(reply.code);
             }
             await this.assignActiveRoom(actor.id, claim, requestId, reply.serverId, roomId);
@@ -364,9 +378,9 @@ export class RoomsService implements OnModuleInit, OnModuleDestroy {
                 if (await this.isJoinBlocked(actor.id, candidate.roomId)) {
                     continue;
                 }
-                const assignedMatchId = await this.results.addAssignmentByRoom(candidate.roomId, actor);
-                if (!assignedMatchId) continue;
-                pendingAssignment = assignedMatchId;
+                const assignment = await this.results.addAssignmentByRoom(candidate.roomId, actor);
+                if (!assignment) continue;
+                pendingAssignment = assignment.inserted ? assignment.matchId : null;
                 const reply = await this.sendCommand<SeatGrant>(room.serverId, {
                     v: CONTROL_VERSION,
                     requestId: randomUUID(),
@@ -387,7 +401,7 @@ export class RoomsService implements OnModuleInit, OnModuleDestroy {
                     pendingAssignment = null;
                     return { roomId: candidate.roomId, roomCode: room.roomCode ?? '', ...reply.payload };
                 }
-                await this.results.removeAssignment(assignedMatchId, actor.id);
+                if (pendingAssignment) await this.results.removeAssignment(pendingAssignment, actor.id);
                 pendingAssignment = null;
                 if (reply.code === ControlErrorCode.RoomNotFound || reply.code === ControlErrorCode.BadPassword) {
                     continue;
@@ -611,6 +625,34 @@ export class RoomsService implements OnModuleInit, OnModuleDestroy {
                 retryAfterMs: Math.max(0, await this.redis.ttlMilliseconds(key)),
                 message: 'Too many requests for this room',
             }, HttpStatus.TOO_MANY_REQUESTS);
+        }
+    }
+
+    private async assertPasswordOpen(roomId: string, clientIp: string): Promise<void> {
+        const ipKey = this.keys.operation(`room-password-wrong:${roomId}:ip:${this.sessionSecurity.hmacIp(clientIp)}`);
+        const lockKey = this.keys.operation(`room-password-lock:${roomId}`);
+        const blockedKey = Number(await this.redis.get(ipKey) ?? '0') >= ROOM_PASSWORD_WRONG_IP_LIMIT
+            ? ipKey
+            : lockKey;
+        const retryAfterMs = await this.redis.ttlMilliseconds(blockedKey);
+        if (retryAfterMs > 0) {
+            throw new HttpException({
+                code: 'JOIN_RATE_LIMITED',
+                retryAfterMs,
+                message: 'Too many wrong passwords for this room',
+            }, HttpStatus.TOO_MANY_REQUESTS);
+        }
+    }
+
+    private async recordWrongPassword(roomId: string, clientIp: string): Promise<void> {
+        const base = `room-password-wrong:${roomId}`;
+        await this.redis.incrementWithTtl(
+            this.keys.operation(`${base}:ip:${this.sessionSecurity.hmacIp(clientIp)}`),
+            ROOM_PASSWORD_WINDOW_SECONDS,
+        );
+        const count = await this.redis.incrementWithTtl(this.keys.operation(base), ROOM_PASSWORD_WINDOW_SECONDS);
+        if (count >= ROOM_PASSWORD_WRONG_LIMIT) {
+            await this.redis.set(this.keys.operation(`room-password-lock:${roomId}`), '1', ROOM_PASSWORD_WINDOW_SECONDS);
         }
     }
 

@@ -107,7 +107,7 @@ function prepare() {
         AUDIT_MAIL_URL: 'http://mailpit:8025', E2E_BASE_URL: 'http://web',
         PORT: '3000', GAME_HOST: '0.0.0.0', GAME_INTERNAL_HOST: '127.0.0.1', GAME_PORT: '4000',
         GAME_MAP_BUNDLE: '/app/server-game/maps/server_maps.json', GAME_ALLOWED_ORIGINS: 'http://web', GAME_TRUSTED_PROXIES: 'loopback,uniquelocal',
-        MATCH_TRUSTED_PROXIES: 'uniquelocal', GATEWAY_HOST: '0.0.0.0', GATEWAY_PORT: '4100', GATEWAY_ALLOWED_GAME_HOSTS: '127.0.0.1,localhost,::1',
+        MATCH_TRUSTED_PROXIES: 'uniquelocal', GATEWAY_TRUSTED_PROXIES: 'loopback,uniquelocal', GATEWAY_HOST: '0.0.0.0', GATEWAY_PORT: '4100', GATEWAY_ALLOWED_GAME_HOSTS: '127.0.0.1,localhost,::1',
         SUPERVISOR_MIN_SERVERS: '1', SUPERVISOR_MAX_SERVERS: '2',
         SUPERVISOR_SCALE_UP_LOAD: '3', SUPERVISOR_SCALE_DOWN_LOAD: '1.3', SUPERVISOR_COOLDOWN_MS: '5000',
         REPLAY_ENABLED: 'true', REPLAY_STORE: 'local', REPLAY_LOCAL_DIR: '/app/replays', REPLAY_SIGNING_KEY_ID: 'audit',

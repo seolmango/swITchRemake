@@ -45,6 +45,9 @@ interface FixtureOptions {
     maxReplayRequestsPerMinute?: number;
     maxConcurrentReplayDownloads?: number;
     maxIpInputPacketsPerSec?: number;
+    heartbeatIntervalMs?: number;
+    heartbeatTimeoutMs?: number;
+    socketBufferHardLimitBytes?: number;
 }
 
 async function fixture(authTimeoutMs = 200, rateLimiter?: AbuseRateLimiter, fixtureOptions: FixtureOptions = {}) {
@@ -97,8 +100,12 @@ async function fixture(authTimeoutMs = 200, rateLimiter?: AbuseRateLimiter, fixt
             maxReplayRequestsPerMinute: fixtureOptions.maxReplayRequestsPerMinute ?? 30,
             maxConcurrentReplayDownloads: fixtureOptions.maxConcurrentReplayDownloads ?? 4,
             socketBufferSoftLimitBytes: 64 * 1024,
-            socketBufferHardLimitBytes: 512 * 1024,
+            socketBufferHardLimitBytes: fixtureOptions.socketBufferHardLimitBytes ?? 512 * 1024,
             socketBufferHardLimitGraceMs: 100,
+            heartbeatIntervalMs: fixtureOptions.heartbeatIntervalMs ?? 5_000,
+            heartbeatTimeoutMs: fixtureOptions.heartbeatTimeoutMs ?? 15_000,
+            maxControlFramesPerWindow: 20,
+            controlFrameWindowMs: 10_000,
         },
     });
     const connected: number[] = [];
@@ -425,6 +432,87 @@ describe('ws transport', () => {
             }
             assert.equal(f.inputUsers.length, 270);
             assert.equal(socket.readyState, WebSocket.OPEN);
+        } finally {
+            await closeSockets([socket]);
+            await f.transport.close();
+        }
+    });
+});
+
+describe('ws heartbeat', () => {
+    it('pong도 프레임도 없는 연결만 끊는다', async () => {
+        const f = await fixture(2_000, undefined, { heartbeatIntervalMs: 50, heartbeatTimeoutMs: 200 });
+        const alive = await authenticate(f.url, f.issue(9).ticket);
+        const dead = new WebSocket(f.url, { origin: 'https://switch.example.com', autoPong: false });
+        try {
+            await once(dead, 'open');
+            dead.send(JSON.stringify({ v: 1, type: 'auth', payload: { ticket: f.issue(10).ticket } }));
+            await once(dead, 'close');
+            await new Promise((resolve) => setTimeout(resolve, 300));
+            assert.equal(alive.readyState, WebSocket.OPEN);
+        } finally {
+            await closeSockets([alive, dead]);
+            await f.transport.close();
+        }
+    });
+});
+
+describe('control frame flood', () => {
+    const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 100));
+
+    /** 서버가 끊기를 잠깐 기다린다. 안 끊으면 false다. */
+    async function closedSoon(socket: WebSocket): Promise<boolean> {
+        const closed = once(socket, 'close').then(() => true);
+        return Promise.race([closed, new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 500))]);
+    }
+
+    for (const authenticated of [true, false]) {
+        it(`ping을 정해진 수보다 많이 보내면 끊는다 (${authenticated ? '인증 뒤' : '인증 전'})`, async () => {
+            const f = await fixture(5_000);
+            const socket = authenticated ? await authenticate(f.url, f.issue().ticket) : connect(f.url);
+            socket.on('error', () => undefined);
+            try {
+                if (!authenticated) await once(socket, 'open');
+                let pongs = 0;
+                socket.on('pong', () => { pongs += 1; });
+                const closed = closedSoon(socket);
+                for (let count = 0; count < 200; count += 1) socket.ping(Buffer.alloc(125));
+                assert.equal(await closed, true);
+                assert.ok(pongs <= 20, `pongs ${pongs}`);
+                assert.equal(f.violations.filter((signal) => signal.detail?.['kind'] === 'control-flood').length, 1);
+            } finally {
+                await closeSockets([socket]);
+                await f.transport.close();
+            }
+        });
+    }
+
+    it('송신 버퍼가 한도에 닿아 있으면 다음 ping에서 바로 끊는다', async () => {
+        const f = await fixture(5_000, undefined, { socketBufferHardLimitBytes: 0 });
+        const socket = connect(f.url);
+        socket.on('error', () => undefined);
+        try {
+            await once(socket, 'open');
+            const closed = closedSoon(socket);
+            socket.ping();
+            assert.equal(await closed, true);
+            assert.equal(f.violations[0]?.detail?.['kind'], 'backpressure');
+        } finally {
+            await closeSockets([socket]);
+            await f.transport.close();
+        }
+    });
+
+    it('거절한 뒤에 밀려오는 인증 전 메시지는 다시 처리하지 않는다', async () => {
+        const f = await fixture(5_000);
+        const socket = connect(f.url);
+        try {
+            await once(socket, 'open');
+            const closed = once(socket, 'close');
+            for (let count = 0; count < 50; count += 1) socket.send('not-auth');
+            await closed;
+            await settle();
+            assert.equal(f.violations.length, 1);
         } finally {
             await closeSockets([socket]);
             await f.transport.close();

@@ -108,7 +108,11 @@ export class ResultService {
      * 먼저 보되, 직전 경기가 이미 기록된 뒤(= 재경기 대기 중)라면 가장 최근 행에 붙인다. 예전에는
      * 미기록 행만 찾아서, 한 경기가 끝난 방에는 아무도 새로 들어올 수 없었다.
      */
-    async addAssignmentByRoom(roomId: string, actor: AssignedActor): Promise<string | null> {
+    /**
+     * `inserted`가 false면 그 사람은 이미 배정돼 있었다. 참가가 실패해도 그 행은 지우면 안 된다 —
+     * 진행 중인 경기의 참가자 배정이 사라지면 결과 전체가 거절된다.
+     */
+    async addAssignmentByRoom(roomId: string, actor: AssignedActor): Promise<{ matchId: string; inserted: boolean } | null> {
         return this.db.transaction(async (tx) => {
             const [match] = await tx.select({ matchId: schema.matches.matchId })
                 .from(schema.matches)
@@ -117,10 +121,11 @@ export class ResultService {
                 .limit(1)
                 .for('update');
             if (!match) return null;
-            await tx.insert(schema.matchAssignments)
+            const rows = await tx.insert(schema.matchAssignments)
                 .values(this.assignment(match.matchId, actor))
-                .onConflictDoNothing();
-            return match.matchId;
+                .onConflictDoNothing()
+                .returning({ matchId: schema.matchAssignments.matchId });
+            return { matchId: match.matchId, inserted: rows.length > 0 };
         });
     }
 

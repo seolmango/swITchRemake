@@ -9,6 +9,7 @@ import {
     type ClientMessage,
     type ServerMessage,
     ViolationKind,
+    resolveForwardedClientIp,
 } from 'shared';
 import { WebSocket, WebSocketServer, type RawData } from 'ws';
 import type { ConnectionManager, OpenConnection } from '../gateway/connection-manager';
@@ -32,6 +33,11 @@ export interface WsProtectionLimits {
     socketBufferSoftLimitBytes: number;
     socketBufferHardLimitBytes: number;
     socketBufferHardLimitGraceMs: number;
+    heartbeatIntervalMs: number;
+    heartbeatTimeoutMs: number;
+    /** 한 연결이 창 하나에서 보낼 수 있는 ping·pong 수. 넘으면 끊는다. */
+    maxControlFramesPerWindow: number;
+    controlFrameWindowMs: number;
 }
 
 export interface WsServerMetadata {
@@ -158,60 +164,11 @@ const ABUSIVE_RATE_MULTIPLIER = 5;
 const ABUSIVE_RATE_WINDOWS = 5;
 const RATE_LIMIT_LOG_INTERVAL_MS = 5_000;
 
-function normalizeIp(ip: string | undefined): string {
-    if (ip === undefined || ip === '') return 'unknown';
-    const unbracketed = ip.startsWith('[') && ip.endsWith(']') ? ip.slice(1, -1) : ip;
-    return unbracketed.startsWith('::ffff:') ? unbracketed.slice(7) : unbracketed;
-}
-
-function ipv4Number(ip: string): number | null {
-    if (isIP(ip) !== 4) return null;
-    return ip.split('.').reduce((result, octet) => ((result << 8) | Number(octet)) >>> 0, 0);
-}
-
-function addressMatches(address: string, rule: string): boolean {
-    const normalizedRule = normalizeIp(rule);
-    if (!normalizedRule.includes('/')) return address === normalizedRule;
-    const [networkText, prefixText] = normalizedRule.split('/');
-    if (networkText === undefined || prefixText === undefined) return false;
-    const addressNumber = ipv4Number(address);
-    const networkNumber = ipv4Number(networkText);
-    const prefix = Number(prefixText);
-    if (addressNumber === null || networkNumber === null || !Number.isInteger(prefix) || prefix < 0 || prefix > 32) return false;
-    const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
-    return (addressNumber & mask) === (networkNumber & mask);
-}
-
-/**
- * 이 요청을 실제로 보낸 사람의 주소.
- *
- * 전달 사슬은 **오른쪽부터** 읽는다. 각 홉이 자기가 본 주소를 뒤에 잇기 때문에, 오른쪽 끝에서
- * 신뢰하는 홉을 걷어내다 처음 만나는 낯선 주소가 우리가 아는 한 가장 앞쪽의 진짜 발신자다.
- *
- * 왼쪽 끝을 쓰면 안 된다. 그 자리는 **클라이언트가 직접 적은 값**이고, 프록시는 그 뒤에 이어
- * 붙일 뿐 지우지 않는다. 예전에는 그 값을 그대로 썼기 때문에 헤더 한 줄로 IP당 연결 제한을
- * 피할 수 있었다.
- *
- * 그래서 이 목록에는 우리 앞에 실제로 있는 홉(게이트웨이, 그 앞의 리버스 프록시)을 전부
- * 적어야 한다. 하나라도 빠지면 그 홉의 주소가 모든 사용자의 주소로 보인다.
- */
+/** 이 요청을 실제로 보낸 사람의 주소. 규칙은 게이트웨이와 함께 shared에 있다. */
 export function resolveClientIp(request: IncomingMessage, trustedProxies: readonly string[]): string {
-    const peer = normalizeIp(request.socket.remoteAddress);
-    const trusted = (address: string): boolean => trustedProxies.some((rule) => addressMatches(address, rule));
-    if (!trusted(peer)) return peer;
-
-    const forwarded = request.headers['x-forwarded-for'];
-    const chain = (Array.isArray(forwarded) ? forwarded : [forwarded ?? ''])
-        .flatMap((value) => value.split(','))
-        .map((value) => normalizeIp(value.trim()))
-        .filter((value) => isIP(value) !== 0);
-
-    for (let index = chain.length - 1; index >= 0; index -= 1) {
-        const address = chain[index] as string;
-        if (!trusted(address)) return address;
-    }
-    // 사슬이 비었거나 전부 우리 홉이다. 그러면 우리가 직접 본 주소가 최선이다.
-    return peer;
+    return resolveForwardedClientIp(
+        request.socket.remoteAddress, request.headers['x-forwarded-for'], trustedProxies, isIP,
+    );
 }
 
 function canonicalOrigin(value: string): string | null {
@@ -277,6 +234,8 @@ class WsConnection implements Connection {
     }
 
     public bufferedBytes(): number {
+        // 밀린 것을 보고 아예 안 보내는 호출자(스냅샷)도 있다. 여기서도 감시해야 hard limit이 걸린다.
+        this.#watchHardLimit();
         return this.#socket.bufferedAmount;
     }
 
@@ -316,7 +275,9 @@ export class WsTransport implements GameTransport {
     readonly #rateLimiter: AbuseRateLimiter;
     readonly #rateLimitViolations: RateLimitViolationAggregator;
     readonly #rateLimitLogTimer: NodeJS.Timeout;
-    readonly #sockets = new Set<WebSocket>();
+    /** 연결마다 마지막으로 무엇이든(프레임, ping, pong) 받은 시각. */
+    readonly #sockets = new Map<WebSocket, number>();
+    #heartbeatTimer: NodeJS.Timeout | null = null;
     #activeReplayDownloads = 0;
     #handlers: TransportHandlers | null = null;
     #accepting = true;
@@ -342,7 +303,9 @@ export class WsTransport implements GameTransport {
             }
             response.writeHead(404).end();
         });
-        this.#webSockets = new WebSocketServer({ noServer: true, maxPayload: Math.max(options.limits.maxJsonFrameBytes, options.limits.maxBinaryFrameBytes) });
+        // pong은 직접 보낸다. ws가 알아서 답하면 읽지 않는 상대가 ping만 쏟아부어 송신 버퍼를
+        // 한없이 키울 수 있고, 그 경로는 어떤 레이트리밋도 거치지 않는다.
+        this.#webSockets = new WebSocketServer({ noServer: true, autoPong: false, maxPayload: Math.max(options.limits.maxJsonFrameBytes, options.limits.maxBinaryFrameBytes) });
         this.#allowedOrigins = new Set(options.allowedOrigins.map(canonicalOrigin).filter((origin): origin is string => origin !== null));
         this.#rateLimiter = options.rateLimiter ?? new AbuseRateLimiter();
         this.#rateLimitViolations = new RateLimitViolationAggregator(options.violationSink);
@@ -353,6 +316,7 @@ export class WsTransport implements GameTransport {
     public async listen(handlers: TransportHandlers): Promise<void> {
         if (this.#handlers !== null) throw new Error('transport is already listening');
         this.#handlers = handlers;
+        this.#startHeartbeat();
         this.#server.on('upgrade', this.#onUpgrade);
         if (this.#server.listening) return;
         await new Promise<void>((resolve, reject) => {
@@ -382,8 +346,10 @@ export class WsTransport implements GameTransport {
     public async close(): Promise<void> {
         this.#accepting = false;
         clearInterval(this.#rateLimitLogTimer);
+        if (this.#heartbeatTimer !== null) clearInterval(this.#heartbeatTimer);
+        this.#heartbeatTimer = null;
         this.#server.off('upgrade', this.#onUpgrade);
-        for (const socket of this.#sockets) socket.close(CloseCode.Normal, 'server shutdown');
+        for (const socket of this.#sockets.keys()) socket.close(CloseCode.Normal, 'server shutdown');
         await new Promise<void>((resolve, reject) => {
             this.#webSockets.close(() => {
                 this.#server.close((error) => {
@@ -392,6 +358,31 @@ export class WsTransport implements GameTransport {
                 });
             });
         });
+    }
+
+    /**
+     * 소리 없이 끊긴 연결(Wi-Fi에서 LTE로 넘어간 휴대폰 등)은 close가 오지 않는다. ping을 보내고
+     * 오래 아무것도 안 온 연결은 terminate한다. 정리는 평소의 close 경로가 한다.
+     */
+    #startHeartbeat(): void {
+        const { heartbeatIntervalMs, heartbeatTimeoutMs } = this.#options.limits;
+        let lastSweep = Date.now();
+        this.#heartbeatTimer = setInterval(() => {
+            const now = Date.now();
+            // 이 타이머 자체가 크게 밀렸다면 서버가 멈춰 있던 것이다. 그동안 도착한 pong은 아직
+            // 안 읽혔으므로 이번에는 아무도 끊지 않는다.
+            const serverStalled = now - lastSweep > heartbeatIntervalMs * 2;
+            lastSweep = now;
+            for (const [socket, lastSeen] of this.#sockets) {
+                if (serverStalled) this.#sockets.set(socket, now);
+                else if (now - lastSeen > heartbeatTimeoutMs) {
+                    socket.terminate();
+                    continue;
+                }
+                if (socket.readyState === WebSocket.OPEN) socket.ping();
+            }
+        }, heartbeatIntervalMs);
+        this.#heartbeatTimer.unref();
     }
 
     readonly #onUpgrade = (request: IncomingMessage, socket: import('node:stream').Duplex, head: Buffer): void => {
@@ -438,8 +429,38 @@ export class WsTransport implements GameTransport {
     #acceptSocket(socket: WebSocket, ip: string): void {
         const open = this.#options.connections.open(ip);
         if (open === null) return socket.close(CloseCode.PolicyViolation, 'connection limit');
-        this.#sockets.add(socket);
+        this.#sockets.set(socket, Date.now());
+        const seen = (): void => { if (this.#sockets.has(socket)) this.#sockets.set(socket, Date.now()); };
         let authenticated: WsConnection | null = null;
+        let dropped = false;
+        // close 프레임은 읽지 않는 상대에게 닿지 않고 쌓인 버퍼도 그대로 남는다. 바로 끊는다.
+        const drop = (reason: 'control-flood' | 'backpressure'): void => {
+            if (dropped) return;
+            dropped = true;
+            this.#signal(open, authenticated, ViolationKind.RateLimit, 'high', { kind: reason });
+            socket.terminate();
+        };
+        const backedUp = (): boolean => socket.bufferedAmount >= this.#options.limits.socketBufferHardLimitBytes;
+        let controlWindowStartedAt = Date.now();
+        let controlFrames = 0;
+        const admitControlFrame = (): boolean => {
+            if (dropped) return false;
+            const now = Date.now();
+            if (now - controlWindowStartedAt >= this.#options.limits.controlFrameWindowMs) {
+                controlWindowStartedAt = now;
+                controlFrames = 0;
+            }
+            controlFrames += 1;
+            if (controlFrames > this.#options.limits.maxControlFramesPerWindow) drop('control-flood');
+            else if (backedUp()) drop('backpressure');
+            return !dropped;
+        };
+        socket.on('ping', (data) => {
+            if (!admitControlFrame()) return;
+            seen();
+            if (socket.readyState === WebSocket.OPEN) socket.pong(data);
+        });
+        socket.on('pong', () => { if (admitControlFrame()) seen(); });
         let authenticating = false;
         let authRequestId: number | null = null;
         const timeout = setTimeout(() => {
@@ -448,6 +469,11 @@ export class WsTransport implements GameTransport {
         timeout.unref();
 
         socket.on('message', (data, isBinary) => {
+            // 닫기로 한 연결에도 상대는 계속 보낼 수 있다. 하나하나 파싱하고 신고하지 않는다.
+            if (dropped || socket.readyState !== WebSocket.OPEN) return;
+            // JSON은 답을 부른다. 답이 이미 쌓여 있으면 유예 없이 끊는다.
+            if (!isBinary && backedUp()) return drop('backpressure');
+            seen();
             void (async () => {
                 const buffer = rawBuffer(data);
                 if (authenticated === null) {

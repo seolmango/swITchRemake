@@ -57,9 +57,16 @@ function nearestFloorToCenter(
 export class GameLifecycle implements RoomLifecyclePort {
     readonly #options: GameLifecycleOptions;
     readonly #sessions = new Map<string, GameSession>();
+    /** 끝났지만 리플레이를 저장하는 중이라 결과를 아직 안 넘긴 경기들. */
+    readonly #finishing = new Set<Promise<void>>();
 
     public constructor(options: GameLifecycleOptions) {
         this.#options = options;
+    }
+
+    /** 저장 중인 경기가 결과를 넘길 때까지 기다린다. 방이 먼저 닫힐 수 있어 방 수로는 알 수 없다. */
+    public async settled(): Promise<void> {
+        while (this.#finishing.size > 0) await Promise.allSettled([...this.#finishing]);
     }
 
     public session(roomId: string): GameSession | null {
@@ -114,7 +121,10 @@ export class GameLifecycle implements RoomLifecyclePort {
             roster,
             ...(trainingGround === undefined ? {} : { trainingGround }),
             violationSink: this.#options.violationSink,
-            recorder: (this.#options.replayRecorderFactory ?? (() => new NullReplayRecorder()))(),
+            // 훈련장은 끝나지 않아 저장되는 일이 없다. 기록하면 메모리와 CPU만 쓴다.
+            recorder: snapshot.mode === RoomMode.Training
+                ? new NullReplayRecorder()
+                : (this.#options.replayRecorderFactory ?? (() => new NullReplayRecorder()))(),
             // 방이 시작할 때 고정한 rules snapshot을 쓴다. 예전 snapshot에 필드가 없을 때만 현재
             // 기본값으로 보완한다.
             maxDurationTicks: typeof snapshot.rules.MAX_MATCH_DURATION_TICKS === 'number'
@@ -125,6 +135,10 @@ export class GameLifecycle implements RoomLifecyclePort {
                 buildId: this.#options.buildId,
                 mapId: snapshot.mapId,
                 mapBundleHash: this.#options.bundle.mapBundleHash,
+            },
+            onFinishing: (finishing) => {
+                this.#finishing.add(finishing);
+                void finishing.finally(() => this.#finishing.delete(finishing));
             },
             onFinished: (finished, result) => {
                 // `finished.id`는 방 id다. 그런데 이 콜백은 리플레이 저장(await)이 끝난 뒤에 오므로,
@@ -156,8 +170,8 @@ export class GameLifecycle implements RoomLifecyclePort {
     }
 
     /** 연결이 끊긴 순간 탈락시킨다. 자리 보존 만료와는 별개의 사건이다. */
-    public participantDisconnected(roomId: string, playerId: number): void {
-        this.#sessions.get(roomId)?.eliminateDisconnected(playerId);
+    public participantDisconnected(roomId: string, ...playerIds: number[]): void {
+        this.#sessions.get(roomId)?.eliminateDisconnected(...playerIds);
     }
 
     public participantRemoved(roomId: string, playerId: number, _reason: string): void {

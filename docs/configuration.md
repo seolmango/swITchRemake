@@ -139,6 +139,7 @@ compose = Docker Compose 파일. **굵게** 표시한 것은 필수, (prod)는 `
 | `GATEWAY_UPSTREAM_CONNECT_TIMEOUT_MS` | gateway | `3000` | 인게임 서버 연결 제한 시간(ms). |
 | `GATEWAY_UPSTREAM_RESPONSE_TIMEOUT_MS` | gateway | `10000` | 인게임 서버 응답 제한 시간(ms). |
 | `GATEWAY_REPLAY_REQUESTS_PER_MINUTE` | gateway | `30` | IP당 분당 리플레이 다운로드 요청 수. |
+| `GATEWAY_TRUSTED_PROXIES` | gateway |  | 리플레이 다운로드 제한에서 X-Forwarded-For를 믿을 앞단 프록시 주소(쉼표, CIDR 가능). 비우면 직접 붙은 프록시 하나를 모두가 나눠 쓴다. Docker 배포는 compose가 채운다. |
 
 ## 감독자
 

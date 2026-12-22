@@ -103,6 +103,7 @@ services:
       GATEWAY_HOST: "0.0.0.0"
       GATEWAY_PORT: "4100"
       GATEWAY_ALLOWED_GAME_HOSTS: "127.0.0.1,localhost,::1"
+      GATEWAY_TRUSTED_PROXIES: ${INTERNAL_SUBNET:-172.29.240.0/24}
       REPLAY_STORE: local
       REPLAY_LOCAL_DIR: /app/replays
     volumes:

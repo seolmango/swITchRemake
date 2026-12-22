@@ -164,13 +164,20 @@ export class CommandConsumer {
     async #run(): Promise<void> {
         let backoffMs = 50;
         while (this.#running) {
+            const startedAt = performance.now();
             try {
                 const processed = await this.pollOnce();
-                backoffMs = processed === 0 ? Math.min(backoffMs * 2, 1_000) : 50;
+                // 명령을 처리했거나 XREADGROUP이 제대로 막혀 있었으면 곧바로 다시 읽는다. 여기서 더
+                // 쉬면 그 사이에 온 방 생성·참가·재접속 명령이 그만큼 늦는다.
+                if (processed > 0 || performance.now() - startedAt >= Math.max(10, (this.#options.readBlockMs ?? 1_000) / 2)) {
+                    backoffMs = 50;
+                    continue;
+                }
             } catch (error: unknown) {
                 this.#logger('Redis command consumer paused; no command was acknowledged', error);
-                backoffMs = Math.min(backoffMs * 2, 1_000);
             }
+            // 바로 돌아온 빈 읽기(Redis 미연결 등)와 오류는 쉬어 간다. 안 그러면 hot loop가 된다.
+            backoffMs = Math.min(backoffMs * 2, 1_000);
             if (this.#running) await new Promise<void>((resolve) => setTimeout(resolve, backoffMs));
         }
     }

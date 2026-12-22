@@ -170,7 +170,8 @@ function filterRequestHeaders(
      * 덮어쓰면 게이트웨이 앞에 리버스 프록시가 있을 때 진짜 클라이언트 주소가 사라지고 모두가
      * 프록시 한 IP로 보인다 — 인게임 서버의 IP당 연결 제한이 정상 사용자를 막게 된다. 대신
      * 읽는 쪽이 **오른쪽부터** 신뢰하는 홉을 걷어내며 읽으면 앞에 무엇이 붙어 있든 위조할 수
-     * 없다. 그래서 신뢰 목록은 인게임 서버 한 곳에만 둔다(GAME_TRUSTED_PROXIES).
+     * 없다. 신뢰 목록은 주소를 보고 제한을 거는 곳마다 둔다 — 인게임 서버(GAME_TRUSTED_PROXIES)와
+     * 게이트웨이의 리플레이 제한(GATEWAY_TRUSTED_PROXIES). 판정 규칙은 shared에 하나뿐이다.
      */
     const observedAddress = normalizeRemoteAddress(remoteAddress);
     if (observedAddress !== null) {

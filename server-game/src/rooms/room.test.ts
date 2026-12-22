@@ -3,6 +3,7 @@ import { test } from 'node:test';
 
 import { ErrorCode, PlayerRole, RoomState, SkillId, SkillRejection, type InputState , RoomMode } from 'shared';
 import type { SeatReservation } from '../gateway/ticket-store';
+import { NETWORK } from '../config/network';
 import type { Connection } from '../transport/game-transport';
 import { Room, type RoomLifecyclePort, type RoomOptions, type RoomStartSnapshot } from './room';
 
@@ -44,7 +45,7 @@ class FakeLifecycle implements RoomLifecyclePort {
     public connectionChanged(_roomId: string, playerId: number, connected: boolean): void {
         this.connections.push({ playerId, connected });
     }
-    public participantDisconnected(_roomId: string, playerId: number): void { this.disconnects.push(playerId); }
+    public participantDisconnected(_roomId: string, ...playerIds: number[]): void { this.disconnects.push(...playerIds); }
     public participantRemoved(_roomId: string, playerId: number, reason: string): void {
         this.removals.push({ playerId, reason });
     }
@@ -796,4 +797,101 @@ test('대기실에서 유예가 끝나면 예전처럼 자리를 놓는다', () 
     context.room.advance();
     assert.equal(context.room.memberByUser(1), null);
     assert.notEqual(context.room.canReserveResume(1), null);
+});
+
+test('카운트다운에 끊긴 사람은 시작 직후 탈락하고, 유예 안에 돌아온 사람은 그대로 뛴다', async () => {
+    const context = setup();
+    context.connect(context.owner);
+    const r2 = seat(2, 0);
+    const r3 = seat(3, 0);
+    const r4 = seat(4, 0);
+    for (const reservation of [r2, r3, r4]) assert.equal(context.room.reserveJoin(reservation, 'secret'), null);
+    const c2 = context.connect(r2);
+    const c3 = context.connect(r3);
+    const c4 = context.connect(r4);
+    await Promise.resolve();
+    context.setNow(5_001);
+    assert.equal(context.room.requestStart(1), null);
+
+    context.room.disconnect(c3, 'test');
+    context.room.disconnect(c4, 'test');
+    const back = seat(4, 5_001, true);
+    assert.equal(context.room.canReserveResume(4), null);
+    context.connect(back);
+    context.setNow(8_001);
+    context.room.advance();
+
+    assert.deepEqual(context.lifecycle.disconnects, [c3.playerId]);
+    assert.equal(context.room.memberByUser(3)?.role, PlayerRole.Spectator);
+    assert.equal(context.room.snapshotAccess(4), 'filtered');
+    const types = c2.messages.map((message) => message.type);
+    assert.ok(types.indexOf('game.started') < types.indexOf('player.eliminated'), 'started가 먼저 나간다');
+});
+
+test('입력이 끊긴 지 오래면 누르고 있던 방향을 버린다', async () => {
+    const { context, c2 } = await playingRoom();
+    context.room.acceptInput(c2, { sequence: 1, left: false, right: true, up: false, down: false, heldActions: 0, pressedActions: 0 } as InputState);
+    context.setNow(context.getNow() + 1_500);
+    assert.equal(context.room.resolvedInputs().length, 1);
+    context.setNow(context.getNow() + 1);
+    assert.deepEqual(context.room.resolvedInputs(), []);
+});
+
+const IDLE = NETWORK.ROOM_IDLE_CLOSE_MS;
+
+test('대기만 하는 방은 30분 뒤 ROOM_CLOSED를 알리고 닫는다', () => {
+    const context = setup();
+    const c1 = context.connect(context.owner);
+    context.setNow(IDLE - 1);
+    // 방 안에서 마음대로 만들 수 있는 활동은 수명을 늘리지 않는다.
+    assert.equal(context.room.setMap(1, 'map-b'), null);
+    assert.equal(context.room.setLoadout(1, SkillId.Flash), null);
+    context.room.advance();
+    assert.equal(context.room.state, RoomState.Waiting);
+
+    context.setNow(IDLE);
+    context.room.advance();
+    assert.equal(context.room.state, RoomState.Closed);
+    const last = c1.messages.at(-1);
+    assert.ok(last?.type === 'error' && last.payload.code === ErrorCode.RoomClosed);
+    assert.equal(c1.closes.length, 1);
+});
+
+test('처음 오는 사람의 입장은 방 수명을 늘리지만 다시 들어오는 것은 늘리지 않는다', () => {
+    const context = setup();
+    context.connect(context.owner);
+    const join = () => {
+        const reservation = seat(2, context.getNow());
+        assert.equal(context.room.reserveJoin(reservation, 'secret'), null);
+        return context.connect(reservation);
+    };
+    context.setNow(IDLE - 1);
+    const first = join();
+    context.setNow(IDLE + 1);
+    context.room.advance();
+    assert.equal(context.room.state, RoomState.Waiting);
+
+    context.room.disconnect(first, 'left');
+    context.setNow(IDLE + 6_000);
+    context.room.advance();
+    assert.equal(context.room.memberByUser(2), null);
+    context.setNow(2 * IDLE - 2);
+    join();
+    context.setNow(2 * IDLE - 1);
+    context.room.advance();
+    assert.equal(context.room.state, RoomState.Closed);
+});
+
+test('경기 중에는 닫지 않고, 경기가 끝난 때부터 다시 30분을 센다', async () => {
+    const { context } = await playingRoom();
+    context.setNow(IDLE * 2);
+    context.room.advance();
+    assert.equal(context.room.state, RoomState.Playing);
+    assert.equal(context.room.finishGame([]), true);
+    context.setNow(IDLE * 3 - 1);
+    context.room.advance();
+    assert.equal(context.room.state, RoomState.Waiting);
+    context.setNow(IDLE * 3);
+    context.room.advance();
+    assert.equal(context.room.state, RoomState.Closed);
 });

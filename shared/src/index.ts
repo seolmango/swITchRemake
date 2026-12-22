@@ -215,3 +215,4 @@ export {
     type RadioTurn,
     type RadioRound,
 } from './humanCheck/round';
+export { normalizeIp, resolveForwardedClientIp, type IpVersionOf } from './net/clientIp';

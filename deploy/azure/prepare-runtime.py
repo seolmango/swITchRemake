@@ -71,6 +71,7 @@ cluster = {
     'GAME_MAX_ROOMS': '2', 'SUPERVISOR_MIN_SERVERS': '1', 'SUPERVISOR_MAX_SERVERS': '1',
     'GATEWAY_HOST': '0.0.0.0', 'GATEWAY_PORT': '4100',
     'GATEWAY_ALLOWED_GAME_HOSTS': '127.0.0.1,localhost,::1',
+    'GATEWAY_TRUSTED_PROXIES': '172.29.241.0/24',
     'REPLAY_ENABLED': 'true', 'REPLAY_STORE': 'local', 'REPLAY_LOCAL_DIR': '/app/replays',
 }
 for filename, values in (

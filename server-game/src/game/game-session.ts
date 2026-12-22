@@ -44,6 +44,8 @@ export interface GameSessionOptions {
     readonly trainingGround?: TrainingGround;
     readonly violationSink: (signal: ViolationSignal) => void;
     readonly onFinished: (session: GameSession, result: MatchResultMessage) => void;
+    /** 저장이 끝나 `onFinished`까지 마치면 풀리는 약속. 종료하는 프로세스가 기다린다. */
+    readonly onFinishing?: (finishing: Promise<void>) => void;
     /** 경기 시작 시 고정하는 최대 tick. 테스트와 복구 snapshot은 명시할 수 있고, 기본은 밸런스 값이다. */
     readonly maxDurationTicks?: number;
     /** 기록을 켜지 않은 호출자(테스트 등)는 생략할 수 있다. 기본은 아무것도 안 하는 레코더다. */
@@ -86,6 +88,8 @@ export class GameSession implements SchedulerTarget {
      */
     readonly #identities: ReadonlyMap<number, ReturnType<Room['participants']>[number]>;
     #finished = false;
+    /** 마지막 프레임을 이미 보냈다. 스케줄러의 publish가 같은 tick을 다시 보내지 않게 한다. */
+    #finalPublished = false;
     readonly #startedAt = Date.now();
 
     public constructor(options: GameSessionOptions) {
@@ -212,15 +216,18 @@ export class GameSession implements SchedulerTarget {
      * 생존자가 종료 인원에 닿았다면 다음 tick의 이동ㆍ충돌까지 진행하지 않고 현재 tick에서 정상
      * 종료 경로를 탄다. 그래야 연결 종료 직후의 승자ㆍ결과ㆍ리플레이가 서로 같은 끝 상태를 본다.
      */
-    public eliminateDisconnected(playerId: number): boolean {
+    public eliminateDisconnected(...playerIds: number[]): boolean {
         if (this.#finished) return false;
-        const player = this.world.players.find((candidate) => candidate.playerId === playerId);
-        if (player === undefined || !player.alive) return false;
-
-        player.connected = false;
-        player.alive = false;
-        player.stats.eliminatedAtTick = this.world.tick;
-        const events: WorldEvent[] = [{ kind: 'eliminated', playerId }];
+        const events: WorldEvent[] = [];
+        for (const playerId of playerIds) {
+            const player = this.world.players.find((candidate) => candidate.playerId === playerId);
+            if (player === undefined || !player.alive) continue;
+            player.connected = false;
+            player.alive = false;
+            player.stats.eliminatedAtTick = this.world.tick;
+            events.push({ kind: 'eliminated', playerId });
+        }
+        if (events.length === 0) return false;
 
         if (this.#options.mode === RoomMode.Match && !this.#matchHasEnded()
             && !this.world.players.some((candidate) => candidate.alive && candidate.isTagger)) {
@@ -246,9 +253,7 @@ export class GameSession implements SchedulerTarget {
                 events,
                 skillRejections: [],
             };
-            this.#replay.recordFinalFrame(frame, this.#pendingTileChanges);
-            this.#pendingTileChanges = [];
-            this.#startFinish();
+            this.#finishWith(frame);
         }
         return true;
     }
@@ -279,42 +284,54 @@ export class GameSession implements SchedulerTarget {
 
         if (this.#options.mode === RoomMode.Match && this.#matchHasEnded()) {
             this.#finished = true;
-            // 스냅샷 주기와 안 맞아도 마지막 tick은 항상 keyframe으로 남긴다.
-            this.#replay.recordFinalFrame(frame);
-            this.#startFinish();
-            // 마지막 프레임은 보낸다. 탈락 순간이 화면에 안 나오면 갑자기 결과창이 뜬다.
-            return frame;
+            this.#finishWith(frame);
         }
         return frame;
     }
 
     public publish(frame: AuthoritativeFrame): void {
+        if (this.#finalPublished) return;
         const tileChanges = this.#pendingTileChanges;
         try {
             for (const target of this.#room.snapshotTargets()) {
                 if (target.access === 'none') continue;
 
-                const full = this.#needsFullSnapshot.delete(target.playerId) || frame.tick <= 1;
-                const payload = encodeForViewer(frame, {
-                    playerId: target.access === 'unfiltered' ? null : target.playerId,
-                    access: target.access,
-                    full,
-                }, this.#roster, tileChanges);
-
-                // backpressure: 밀린 연결에는 교체 가능한 위치 스냅샷을 건너뛴다. 타일 변경처럼 누적돼야
-                // 하는 것은 full 스냅샷으로 따라잡게 만든다.
-                if (!full && target.connection.bufferedBytes() > NETWORK.SOCKET_BUFFER_SOFT_LIMIT_BYTES) {
+                const full = this.#needsFullSnapshot.has(target.playerId) || frame.tick <= 1;
+                // backpressure: 밀린 연결에는 스냅샷을 건너뛴다. 타일 변경처럼 누적돼야 하는 것은
+                // full 스냅샷으로 따라잡게 만든다. full도 여기서 거른다 — 전송 계층은 밀린 연결의
+                // 바이너리를 조용히 버리므로, 그냥 넘기면 보낸 줄 알고 요청을 지워 버린다.
+                if (target.connection.bufferedBytes() >= NETWORK.SOCKET_BUFFER_SOFT_LIMIT_BYTES) {
                     this.#needsFullSnapshot.add(target.playerId);
                     continue;
                 }
-                target.connection.sendBinary(payload);
+                target.connection.sendBinary(encodeForViewer(frame, {
+                    playerId: target.access === 'unfiltered' ? null : target.playerId,
+                    access: target.access,
+                    full,
+                }, this.#roster, tileChanges));
+                this.#needsFullSnapshot.delete(target.playerId);
             }
 
-            // #finish()가 이미 이번 tick의 마지막 프레임을 기록했다. 여기서 다시 쓰면 중복이다.
+            // #finishWith()가 이미 이번 tick의 마지막 프레임을 기록했다. 여기서 다시 쓰면 중복이다.
             if (!this.#finished) this.#replay.recordSnapshotTick(frame, tileChanges);
         } finally {
             // full 뷰어와 delta 뷰어, 리플레이가 모두 같은 누적분을 소비한 뒤에만 비운다.
             this.#pendingTileChanges = [];
+        }
+    }
+
+    /**
+     * 마지막 프레임을 기록하고 **방이 PLAYING인 동안** 보낸 뒤 경기를 닫는다. 순서가 바뀌면 보낼
+     * 대상이 없어, 결정적인 탈락 장면 없이 결과창이 뜬다.
+     */
+    #finishWith(frame: AuthoritativeFrame): void {
+        // 스냅샷 주기와 안 맞아도 마지막 tick은 항상 keyframe으로 남긴다.
+        this.#replay.recordFinalFrame(frame, this.#pendingTileChanges);
+        try {
+            this.publish(frame);
+        } finally {
+            this.#finalPublished = true;
+            this.#startFinish();
         }
     }
 
@@ -379,7 +396,8 @@ export class GameSession implements SchedulerTarget {
      * 결과 전송(outbox)은 여기서 기다리지 않는다 — 그건 네트워크 왕복이라 다른 문제다.
      */
     #startFinish(): void {
-        void this.#finish().catch((error: unknown) => this.#handleFinishException(error));
+        const finishing = this.#finish().catch((error: unknown) => this.#handleFinishException(error));
+        this.#options.onFinishing?.(finishing);
     }
 
     /** 종료 불변식 하나가 무너져도 이 방만 정리하고 다른 방의 게임 루프에는 전파하지 않는다. */
