@@ -46,10 +46,74 @@ test('수풀 한가운데 있으면 은신이다', () => {
     assert.equal(isConcealed(w, w.players[0]!), true);
 });
 
-test('몸이 수풀 밖으로 조금이라도 삐져나오면 은신이 아니다', () => {
-    // 타일 경계에서 반지름만큼 안 들어온 위치.
-    const w = world(['.b.', '.b.', '.b.'], [at(1, 1, 1, { x: TILE / 2 - RADIUS + 1, y: 0 })]);
-    assert.equal(isConcealed(w, w.players[0]!), false, '수풀 가장자리에 걸쳤는데 은신 처리됐다');
+/** 화면에 그려지는 몸의 반지름. */
+const BODY = RADIUS * VISIBILITY.CONCEAL_BODY_RADIUS_RATIO;
+
+/** 좌표를 직접 지정한 플레이어의 은신 여부. */
+function concealedAt(rows: readonly string[], x: number, y: number): boolean {
+    const w = world(rows, [{ ...at(1, 0, 0), x, y }]);
+    return isConcealed(w, w.players[0]!);
+}
+
+test('몸이 수풀 밖 바닥으로 조금이라도 삐져나오면 은신이 아니다', () => {
+    const rows = ['.b.', '.b.', '.b.'];
+    const y = 1.5 * TILE;
+    assert.equal(concealedAt(rows, 2 * TILE - BODY + 1, y), false, '수풀 가장자리에 걸쳤는데 은신 처리됐다');
+    assert.equal(concealedAt(rows, TILE + BODY - 1, y), false);
+});
+
+test('그려지는 몸이 수풀 안에 다 들어가면 충돌 원이 조금 걸쳐도 은신이다', () => {
+    const rows = ['.b.', '.b.', '.b.'];
+    const y = 1.5 * TILE;
+    assert.ok(BODY < RADIUS);
+    assert.equal(concealedAt(rows, 2 * TILE - BODY, y), true);
+    assert.equal(concealedAt(rows, TILE + BODY, y), true);
+});
+
+test('벽에 붙거나 몇 px 파고들어도 은신이 유지된다', () => {
+    const rows = ['###', '#b#', '###'];
+    for (const depth of [0, 1e-9, 1, 8, 40]) {
+        const near = TILE + RADIUS - depth;
+        const far = 2 * TILE - RADIUS + depth;
+        const mid = 1.5 * TILE;
+        for (const [x, y] of [[near, near], [near, far], [far, near], [far, far], [near, mid], [mid, far]]) {
+            assert.equal(concealedAt(rows, x!, y!), true, `파고든 깊이 ${depth}`);
+        }
+    }
+});
+
+test('폭 1칸짜리 수풀 통로에서는 벽에 붙어도 은신이다', () => {
+    const rows = ['###', 'bbb', '###'];
+    assert.equal(concealedAt(rows, TILE, TILE + RADIUS), true);
+    assert.equal(concealedAt(rows, 2 * TILE, 2 * TILE - RADIUS), true);
+});
+
+test('벽 모서리 옆 대각선 바닥에 걸치면 노출이다', () => {
+    // (2,0)만 바닥. 몸이 수풀 칸의 오른쪽 위 모서리에 걸친다.
+    const rows = ['#b.', '#b#', '###'];
+    assert.equal(concealedAt(rows, 2 * TILE - 40, TILE + 40), false);
+    assert.equal(concealedAt(rows, 2 * TILE - RADIUS, TILE + RADIUS), true);
+});
+
+test('벽이 부서져 바닥이 되면 그때부터는 걸침이다', () => {
+    const x = 2 * TILE - 40;
+    const y = 1.5 * TILE;
+    assert.equal(concealedAt(['###', '#b#', '###'], x, y), true);
+    assert.equal(concealedAt(['###', '#b.', '###'], x, y), false);
+});
+
+test('연막이 걷혀 바닥이 되면 노출이다', () => {
+    assert.equal(concealedAt(['###', '#g#', '###'], 1.5 * TILE, 1.5 * TILE), true);
+    assert.equal(concealedAt(['###', '#.#', '###'], 1.5 * TILE, 1.5 * TILE), false);
+});
+
+test('중심이 벽·바닥·맵 밖이면 은신이 아니다', () => {
+    const rows = ['bbb', 'b#b', 'bb.'];
+    assert.equal(concealedAt(rows, 1.5 * TILE, 1.5 * TILE), false, '벽 속');
+    assert.equal(concealedAt(rows, 2.5 * TILE, 2.5 * TILE), false, '바닥');
+    for (const [x, y] of [[-1, 10], [10, -1], [3 * TILE, 10], [10, 3 * TILE]]) {
+        assert.equal(concealedAt(rows, x!, y!), false, '맵 밖');
+    }
 });
 
 test('연막도 수풀과 같이 은신 타일이다', () => {
@@ -57,9 +121,10 @@ test('연막도 수풀과 같이 은신 타일이다', () => {
     assert.equal(isConcealed(w, w.players[0]!), true);
 });
 
-test('맵 밖에 걸치면 은신할 수 없다', () => {
-    const w = world(['bb', 'bb'], [at(1, 0, 0, { x: -TILE / 2, y: 0 })]);
-    assert.equal(isConcealed(w, w.players[0]!), false);
+test('맵 경계는 벽처럼 다뤄 붙어 있어도 은신이 유지된다', () => {
+    const rows = ['bb', 'bb'];
+    assert.equal(concealedAt(rows, RADIUS, RADIUS), true);
+    assert.equal(concealedAt(rows, 2 * TILE - RADIUS + 4, TILE), true);
 });
 
 test('멀리 있는 은신 플레이어는 아예 전송 대상이 아니다', () => {

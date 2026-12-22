@@ -1,13 +1,13 @@
 // 생성 파일. `npm run balance:release`가 쓴다. 손으로 고치지 않는다.
 // 마지막으로 릴리스한 규칙 버전과 그때의 값. rules.ts가 지금 값과 비교해 RULES_VERSION을 정한다.
 export const RULES_LOCK = {
-    version: '0.6.0',
-    releasedAt: '2026-10-07',
+    version: '0.6.1',
+    releasedAt: '2026-12-22',
     valuesHash: '00f38a96ff3fd89d882538708e5b92c285521b0368c15d84cb37797c2c9142cc',
     simulationHash: '1fc4ece9618bc4f11ae1accbe2b18047aefdc2af62d9441b32de6ba1333daf53',
     visibility: {
-        coreVersion: 1,
-        hash: '6e81cc1a2f149411e6749330508d2efa4bb6c2d7c2e063afd1c755999820c672'
+        coreVersion: 2,
+        hash: 'bb67f0dd3034db19a09d32352400c6146cc77f1f8f63aadee7aa35c51f7b4d66'
     },
     values: {
         'MOVEMENT.BASE_SPEED_TILES_PER_SEC': 2.1,

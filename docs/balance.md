@@ -2,7 +2,7 @@
 
 <!-- npm run balance:release가 생성한다. 손으로 고치지 않는다. -->
 
-규칙 버전 **0.6.0** (2026-10-07). 바꾸는 법은 [CONTRIBUTING.md](../CONTRIBUTING.md#밸런스-바꾸기), 지난 변경은 [CHANGELOG.md](../CHANGELOG.md).
+규칙 버전 **0.6.1** (2026-12-22). 바꾸는 법은 [CONTRIBUTING.md](../CONTRIBUTING.md#밸런스-바꾸기), 지난 변경은 [CHANGELOG.md](../CHANGELOG.md).
 
 ## 지켜야 하는 관계
 

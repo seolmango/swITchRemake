@@ -14,8 +14,8 @@
  *
  *  1. **뷰포트 컬링** — 시야는 원이 아니라 16:9 사각형이다. 화면에 안 들어오면 안 보낸다.
  *     원으로 하면 화면 구석에 있어야 할 플레이어가 사라진다.
- *  2. **은신** — 플레이어 원이 은신 타일(수풀·연막) 안에 완전히 들어가 있으면 숨은 것이다.
- *     한 픽셀이라도 밖으로 삐져나오면 숨은 게 아니다.
+ *  2. **은신** — 몸의 중심이 은신 타일(수풀·연막) 위에 있고, 화면에 그려지는 몸이 트인 칸(바닥)에
+ *     조금도 걸치지 않으면 숨은 것이다. 벽과 맵 밖은 몸이 들어갈 수 없는 곳이라 걸침으로 치지 않는다.
  *  3. **근접 노출** — 숨어 있어도 아주 가까이 붙으면 보인다. 레거시의 21칸 창을 그대로 쓴다.
  *     이게 없으면 수풀에 들어간 순간 완전 무적이 된다.
  *
@@ -34,15 +34,36 @@ export const VISIBILITY = Object.freeze({
     REVEAL_AXIS: 3,
     /** 근접 창 안의 은신 타일을 이만큼 비치게 한다. 0이면 완전 투명. */
     NEARBY_CONCEALMENT_ALPHA: 0.45,
+    /**
+     * 은신을 판정할 때의 몸 반지름 / 충돌 반지름. 충돌 원은 0.4타일이지만 화면의 몸(채움)은 0.375타일
+     * (클라이언트 `PLAYER.radius`)이다. 충돌 원으로 재면 눈에는 수풀 안에 다 들어갔는데 노출된다.
+     * 외곽선은 채움 바깥으로 살짝 나가지만 장식이므로 채움을 기준으로 한다.
+     */
+    CONCEAL_BODY_RADIUS_RATIO: 0.375 / 0.4,
 });
 
+/**
+ * 은신 판정에서 타일이 하는 역할.
+ *  - `cover`: 몸을 가린다.
+ *  - `solid`: 몸이 들어갈 수 없다(서버 `static-collision`의 `isSolid`와 같은 뜻). 걸침으로 치지 않는다.
+ *  - `open`: 몸이 걸치면 드러난다.
+ *
+ * `Record`라서 타일 종류가 늘면 여기서 타입 오류가 난다.
+ */
+const TILE_ROLE: Readonly<Record<TilePhysics, 'cover' | 'solid' | 'open'>> = {
+    [TilePhysics.Floor]: 'open',
+    [TilePhysics.Wall]: 'solid',
+    [TilePhysics.Bush]: 'cover',
+    [TilePhysics.Gas]: 'cover',
+};
+
 function isConcealmentTile(physics: TilePhysics | undefined): boolean {
-    return physics === TilePhysics.Bush || physics === TilePhysics.Gas;
+    return physics !== undefined && TILE_ROLE[physics] === 'cover';
 }
 
 /**
  * 원이 타일 AABB와 겹치는가. closest point 방식이라 모서리 충돌도 같은 식으로 처리된다.
- * 벽 충돌 판정과 같은 계산이며, 여기서는 "은신 타일이 아닌 곳에 몸이 걸쳤는가"를 볼 때 쓴다.
+ * 벽 충돌 판정과 같은 계산이며, 여기서는 "트인 칸에 몸이 걸쳤는가"를 볼 때 쓴다.
  */
 function circleOverlapsTile(cx: number, cy: number, r: number, tx: number, ty: number, size: number): boolean {
     const left = tx * size;
@@ -57,26 +78,34 @@ function circleOverlapsTile(cx: number, cy: number, r: number, tx: number, ty: n
 /**
  * 플레이어가 은신 상태인가.
  *
- * 원 전체가 은신 타일 위에 있어야 한다. 원이 걸치는 타일 중 하나라도 은신 타일이 아니면 노출이다.
+ * 두 조건을 모두 만족해야 한다.
+ *
+ *  1. 몸의 중심이 은신 타일 위에 있다. 중심이 바닥·벽·맵 밖이면 노출이다.
+ *  2. 그려지는 몸(`CONCEAL_BODY_RADIUS_RATIO`)이 걸치는 트인 칸이 없다.
+ *
+ * 벽과 맵 밖은 2에서 보지 않는다. 충돌이 원을 벽에 정확히 접하게 밀어내므로 부동소수점 오차만으로
+ * "벽에 걸쳤다"가 되고, 플레이어끼리 벽 앞에서 밀면 몇 px 파고들기도 한다. 어느 쪽도 몸이 드러난 것은
+ * 아니다. 자기장이 벽을 부숴 바닥이 되면 그때부터는 트인 칸이다.
+ *
  * 레거시는 이 판정을 인접 타일 조건 분기 열댓 개로 근사했는데, 원-타일 겹침으로 바꾸면 같은 의도를
  * 훨씬 짧게 표현할 수 있고 모서리 케이스가 저절로 맞는다.
- *
- * 맵 밖은 은신 타일이 아니다. 맵 경계에 붙어 있으면 숨을 수 없다.
  */
 export function isConcealed(world: VisibilityWorld, actor: VisibilityActor): boolean {
     const { tileSize, cols, rows, tiles } = world;
-    const minTx = Math.floor((actor.x - actor.radius) / tileSize);
-    const maxTx = Math.floor((actor.x + actor.radius) / tileSize);
-    const minTy = Math.floor((actor.y - actor.radius) / tileSize);
-    const maxTy = Math.floor((actor.y + actor.radius) / tileSize);
+    // 맵 밖 좌표는 `tiles`에서 undefined가 나오므로 여기서 함께 걸러진다.
+    if (!isConcealmentTile(tiles[Math.floor(actor.y / tileSize)]?.[Math.floor(actor.x / tileSize)])) return false;
+
+    const radius = actor.radius * VISIBILITY.CONCEAL_BODY_RADIUS_RATIO;
+    const minTx = Math.max(0, Math.floor((actor.x - radius) / tileSize));
+    const maxTx = Math.min(cols - 1, Math.floor((actor.x + radius) / tileSize));
+    const minTy = Math.max(0, Math.floor((actor.y - radius) / tileSize));
+    const maxTy = Math.min(rows - 1, Math.floor((actor.y + radius) / tileSize));
 
     for (let ty = minTy; ty <= maxTy; ty++) {
         for (let tx = minTx; tx <= maxTx; tx++) {
-            const outside = tx < 0 || ty < 0 || tx >= cols || ty >= rows;
-            const physics = outside ? undefined : tiles[ty]?.[tx];
-            if (isConcealmentTile(physics)) continue;
-            // 은신 타일이 아닌 칸이다. 몸이 여기 걸쳐 있으면 숨은 게 아니다.
-            if (circleOverlapsTile(actor.x, actor.y, actor.radius, tx, ty, tileSize)) return false;
+            const physics = tiles[ty]?.[tx];
+            if (physics === undefined || TILE_ROLE[physics] !== 'open') continue;
+            if (circleOverlapsTile(actor.x, actor.y, radius, tx, ty, tileSize)) return false;
         }
     }
     return true;

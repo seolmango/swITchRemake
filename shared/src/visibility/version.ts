@@ -5,4 +5,4 @@
  * 기록된 버전이 다르면, 재생 화면이 그때 실제로 보였던 화면과 다를 수 있다는 뜻이다.
  * 그래서 이 숫자를 올릴 때는 과거 리플레이가 어떻게 되는지 함께 판단해야 한다.
  */
-export const VISIBILITY_CORE_VERSION = 1;
+export const VISIBILITY_CORE_VERSION = 2;
