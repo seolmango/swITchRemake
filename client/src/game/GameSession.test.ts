@@ -55,6 +55,33 @@ describe('training session authoritative snapshot transitions', () => {
         expect(gameSession.getSnapshot().roomState).toBe(RoomState.Waiting);
     });
 
+    it('forgets a match that ended while disconnected, but not on the normal or countdown path', () => {
+        const match = (roomState: string) => ({ ...lobby(), mode: RoomMode.Match, roomState });
+        const start = () => {
+            TestSocket.current.message('game.starting', { startsAtTick: 1, countdownMs: 3000, mapId: 'm', gameplay: {} });
+            TestSocket.current.message('game.started', { startTick: 1, taggerId: 2 });
+        };
+        TestSocket.current.message('game.starting', { startsAtTick: 1, countdownMs: 3000, mapId: 'm', gameplay: {} });
+        TestSocket.current.message('lobby.state', match(RoomState.Countdown));
+        expect(gameSession.getSnapshot().starting).not.toBeNull();
+
+        start();
+        TestSocket.current.message('lobby.state', match(RoomState.PostGame));
+        expect(gameSession.getSnapshot()).toMatchObject({ starting: null, started: null, taggerId: null, ended: null });
+
+        // 정상 순서: game.ended가 먼저 오고 결과는 그대로 남는다.
+        start();
+        TestSocket.current.message('game.ended', { matchId: 'x', winnerIds: [1], returnsAt: 1 });
+        TestSocket.current.message('lobby.state', match(RoomState.PostGame));
+        TestSocket.current.message('lobby.state', match(RoomState.Waiting));
+        expect(gameSession.getSnapshot().ended?.matchId).toBe('x');
+
+        // 훈련장은 건드리지 않는다.
+        start();
+        TestSocket.current.message('lobby.state', { ...lobby(), roomState: RoomState.Waiting });
+        expect(gameSession.getSnapshot().started).not.toBeNull();
+    });
+
     it('does not confuse hidden players with elimination and revives on reappearance', () => {
         TestSocket.current.message('player.eliminated', { playerId: 1 });
         gameSession.updateHudSnapshot(snapshot({ players: [] }));

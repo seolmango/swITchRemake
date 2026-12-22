@@ -399,8 +399,16 @@ class GameSession {
                 });
                 this.startPingLoop();
                 break;
-            case 'lobby.state':
+            case 'lobby.state': {
+                // 서버는 game.ended를 PostGame의 lobby.state보다 먼저 보낸다. 경기를 알고 있는데 끝났다는
+                // 말 없이 방이 PostGame·Waiting이 됐다면 끊긴 사이에 끝난 것이다. 남겨 두면 게임 화면이 멈춘다.
+                const { roomState, mode } = message.payload;
+                const missedEnd = mode !== RoomMode.Training
+                    && (roomState === RoomState.PostGame || roomState === RoomState.Waiting)
+                    && this.state.ended === null
+                    && (this.state.starting !== null || this.state.started !== null);
                 this.setState({
+                    ...(missedEnd ? { starting: null, started: null, taggerId: null } : {}),
                     lobby: message.payload,
                     // 경기 중에 들어온 사람은 game.ended를 받지 않는다. 방 상태는 여기서 따라간다.
                     ...(message.payload.roomState ? { roomState: message.payload.roomState } : {}),
@@ -409,6 +417,7 @@ class GameSession {
                     role: roleFromLobby(this.state.role, message.payload.selfId ?? this.state.selfId, message.payload.players),
                 });
                 break;
+            }
             case 'game.starting':
                 this.latestSnapshot = null;
                 this.startupSnapshots.clear();

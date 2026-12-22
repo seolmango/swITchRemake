@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RoomState } from 'shared';
 
 const mocks = vi.hoisted(() => ({
-    sendInput: vi.fn(),
+    sendInput: vi.fn(), navigate: vi.fn(), follow: vi.fn(), free: vi.fn(),
     session: {
         status: 'connected', roomId: 'local-test', role: 'player', selfId: 1,
         roomState: 'playing', starting: { mapId: 'TrainingGround', gameplay: { simulationHz: 30 } }, started: { startTick: 0 }, ended: null,
@@ -13,7 +13,7 @@ const mocks = vi.hoisted(() => ({
         trainingPlayers: [], skillRejections: [], cooldowns: null,
     },
 }));
-vi.mock('react-router-dom', () => ({ useNavigate: () => vi.fn(), useSearchParams: () => [new URLSearchParams()] }));
+vi.mock('react-router-dom', () => ({ useNavigate: () => mocks.navigate, useSearchParams: () => [new URLSearchParams()] }));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 vi.mock('../game/useGameSession.ts', () => ({ useGameSession: () => mocks.session }));
 vi.mock('../game/GameSession.ts', () => ({ gameSession: {
@@ -23,8 +23,8 @@ vi.mock('../game/GameSession.ts', () => ({ gameSession: {
     getLatestSnapshot: () => new ArrayBuffer(0), updateHudSnapshot: () => undefined, setTrainingPads: () => undefined,
 } }));
 vi.mock('../game/index.ts', () => {
-    const engine = { whenReady: async () => undefined, map: { load: () => undefined },
-        setTrainingPads: () => undefined, applySnapshot: () => ({ tick: 0 }), camera: { follow: () => undefined } };
+    const engine = { whenReady: async () => undefined, map: { load: () => undefined, setSmokeSchedule: () => undefined },
+        setTrainingPads: () => undefined, applySnapshot: () => ({ tick: 0 }), camera: { follow: mocks.follow, free: mocks.free } };
     return { EngineMode: { Play: 'play' }, SwitchGame: ({ onEngine, trainingHud }: {
         onEngine: (engine: unknown) => void; trainingHud?: { onSettings: () => void };
     }) => {
@@ -50,7 +50,7 @@ describe('configured movement in the live game page', () => {
     };
     beforeEach(async () => {
         vi.useFakeTimers(); vi.clearAllMocks(); vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
-        mocks.session.roomState = RoomState.Playing;
+        Object.assign(mocks.session, { roomState: RoomState.Playing, role: 'player', started: { startTick: 0 }, starting: { mapId: 'TrainingGround', gameplay: { simulationHz: 30 } } });
         useSettingsStore.getState().resetSettings();
         useSettingsStore.getState().setVolume('master', 0);
         useSettingsStore.getState().setKeyBinding('moveUp', 0, 'Shift+KeyW');
@@ -93,6 +93,24 @@ describe('configured movement in the live game page', () => {
         press('KeyW'); expect(await poll()).toMatchObject({ up: true, down: false });
         press('ShiftLeft', { shiftKey: true }); expect(await poll()).toMatchObject({ up: false, down: true });
         release('ShiftLeft'); expect(await poll()).toMatchObject({ up: true, down: false });
+    });
+
+    it('goes to the lobby when the match ended while disconnected, not during countdown', async () => {
+        Object.assign(mocks.session, { roomState: RoomState.Countdown, started: null, starting: null });
+        await act(async () => root.render(<GamePage />));
+        expect(mocks.navigate).not.toHaveBeenCalled();
+        mocks.session.roomState = RoomState.PostGame;
+        await act(async () => root.render(<GamePage />));
+        expect(mocks.navigate).toHaveBeenCalledWith('/rooms/local-test/lobby', { replace: true });
+    });
+
+    it('frees the camera once on elimination in a real match', async () => {
+        expect(mocks.free).not.toHaveBeenCalled();
+        mocks.session.role = 'spectator';
+        await act(async () => root.render(<GamePage />));
+        await act(async () => root.render(<GamePage />));
+        expect(mocks.free).toHaveBeenCalledTimes(1);
+        expect(mocks.follow).not.toHaveBeenCalled();
     });
 
     it('keeps keyboard focus in training settings and restores it when Escape closes the dialog', async () => {

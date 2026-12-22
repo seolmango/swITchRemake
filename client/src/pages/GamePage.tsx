@@ -110,15 +110,25 @@ export const GamePage: React.FC<{ training?: boolean }> = ({ training = false })
         navigate(`/rooms/${encodeURIComponent(session.roomId)}/lobby`, { replace: true });
     }, [live, navigate, session.role, session.roomId, training]);
 
+    // 끊긴 사이에 경기가 끝나면 game.ended를 못 받는다(GameSession이 starting·started를 비운다).
+    // 결과 화면에 필요한 matchId가 없으므로 대기실로 간다.
+    useEffect(() => {
+        if (training || !live || !session.roomId || session.ended || session.starting || session.started) return;
+        if (session.roomState !== RoomState.PostGame && session.roomState !== RoomState.Waiting) return;
+        navigate(`/rooms/${encodeURIComponent(session.roomId)}/lobby`, { replace: true });
+    }, [live, navigate, session.ended, session.roomId, session.roomState, session.started, session.starting, training]);
+
     const loadMap = useCallback(async (engine: SwitchEngine, id: string, hash: string, gameOrigin: string) => {
         const key = `${hash}:${id}`;
         if (loadedMapId.current === key) return;
         mapReady.current = false;
         setMapError(null);
         try {
-            const { view, markers } = await verifiedMapView(id, hash, gameOrigin);
+            const { view, markers, smoke } = await verifiedMapView(id, hash, gameOrigin);
             if (engineRef.current !== engine) return;
             engine.map.load(view);
+            // 훈련장은 서버가 timeline을 비운다. 가스가 사라지지 않으니 남은 시간도 없다.
+            engine.map.setSmokeSchedule(training ? null : smoke);
             // 패드는 맵과 같은 번들에서 온다. 별도 메시지로 받으면 두 경로가 갈라질 자리가 생긴다.
             const pads = trainingPadsFromMarkers(markers, TILE_SIZE);
             setTrainingMap(view);
@@ -136,7 +146,7 @@ export const GamePage: React.FC<{ training?: boolean }> = ({ training = false })
             setMapError(error instanceof Error ? error.message : String(error));
             console.error(`[swITch] failed to load map "${id}"`, error);
         }
-    }, [applySnapshot]);
+    }, [applySnapshot, training]);
 
     const handleEngine = useCallback((engine: SwitchEngine | null) => {
         engineRef.current = engine;
@@ -155,9 +165,10 @@ export const GamePage: React.FC<{ training?: boolean }> = ({ training = false })
     }, [loadMap, mapBundleHash, mapId, session.gameHttpOrigin]);
 
     useEffect(() => {
-        if (!training) return;
+        // 탈락하면 따라갈 내 몸이 없다. 풀어 주지 않으면 죽은 자리에 화면이 굳어 끌기·휠이 안 먹는다.
+        // 역할이 바뀔 때만 돌므로 그 뒤에 명단에서 고른 관전 대상은 그대로다.
         if (session.role === 'spectator') engineRef.current?.camera.free();
-        else if (session.role === 'player' && session.selfId !== null) engineRef.current?.camera.follow(session.selfId);
+        else if (training && session.role === 'player' && session.selfId !== null) engineRef.current?.camera.follow(session.selfId);
     }, [session.role, session.selfId, training, engineReady]);
 
     useEffect(() => {

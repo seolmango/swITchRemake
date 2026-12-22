@@ -42,6 +42,7 @@ export const LobbyPage: React.FC = () => {
     const localControl: PlayerControl = touchVisible ? 'touch' : 'keyboard';
     const live = session.roomId === currentRoomId;
     const resumeAttempted = useRef(false);
+    const [retrying, setRetrying] = useState(false);
     const leavingRoom = useRef(false);
     const transitioningToGame = useRef(false);
     const pageUnloading = useRef(false);
@@ -105,6 +106,11 @@ export const LobbyPage: React.FC = () => {
         gameSession.send({ type: 'lobby.setControl', payload: { control: localControl } });
     }, [live, session.selfId, serverControl, localControl]);
     const room = liveRoom;
+    // 재접속을 포기해도 세션은 마지막 명단을 들고 있다. 말해 주지 않으면 버튼만 안 먹는 화면이 된다.
+    // 강퇴·방 닫힘은 아래 효과가 방 목록으로 보내므로 여기서 다루지 않는다.
+    const connectionLost = live && session.status === 'disconnected'
+        && session.errorCode !== 'KICKED' && session.errorCode !== 'ROOM_CLOSED';
+    const { dialogRef: lostDialogRef, onDialogKeyDown: onLostDialogKeyDown } = useModalFocusTrap<HTMLElement>(() => undefined, connectionLost && room !== null);
     const displayCode = session.roomCode ?? currentRoomId;
 
     useEffect(() => {
@@ -230,7 +236,7 @@ export const LobbyPage: React.FC = () => {
         }
         return null;
     })();
-    const statusText = (errorText ?? pendingLoadoutMessage ?? message)
+    const statusText = (live && session.status === 'reconnecting' ? t('lobby.reconnecting') : errorText ?? pendingLoadoutMessage ?? message)
         || ((room?.startLockMs ?? 0) > 0
             ? t('lobby.startLocked', { seconds: startLockSeconds })
             : !hasEnoughPlayers
@@ -270,6 +276,16 @@ export const LobbyPage: React.FC = () => {
         gameSession.send({ type: 'lobby.leave', payload: {} });
         gameSession.disconnect();
         navigate('/rooms');
+    };
+
+    const retryConnection = () => {
+        setRetrying(true);
+        setResumeFailed(false);
+        void resumeRoom(currentRoomId)
+            .then((grant) => gameSession.connect(grant, { isPrivate: session.isPrivate }))
+            // connect가 시작된 뒤 실패하면 명단이 비어 '복구 실패' 화면이 뜨고, 그 전이면 이 대화상자가 남는다.
+            .catch(() => setResumeFailed(true))
+            .finally(() => setRetrying(false));
     };
 
     const startMatch = () => {
@@ -403,6 +419,19 @@ export const LobbyPage: React.FC = () => {
                         )}
                     </div>
                 </footer>
+
+                {connectionLost && (
+                    <div className="lobby-dialog-backdrop" role="presentation">
+                        <section ref={lostDialogRef} className="lobby-dialog" role="alertdialog" aria-modal="true" aria-labelledby="lost-dialog-title" tabIndex={-1} onKeyDown={onLostDialogKeyDown}>
+                            <h2 id="lost-dialog-title">{t('game.connectionLost')}</h2>
+                            {resumeFailed && <p role="status">{t('lobby.resumeFailed')}</p>}
+                            <div className="lobby-dialog-actions">
+                                <button type="button" onClick={() => navigate('/rooms', { replace: true })}>{t('nav.back')}</button>
+                                <button type="button" className="is-primary" autoFocus disabled={retrying} onClick={retryConnection}>{t('common.retry')}</button>
+                            </div>
+                        </section>
+                    </div>
+                )}
 
                 {skillPickerOpen && self && (
                     <div className="lobby-dialog-backdrop" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && setSkillPickerOpen(false)}>

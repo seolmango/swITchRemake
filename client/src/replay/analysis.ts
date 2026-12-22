@@ -106,6 +106,8 @@ export interface ReplayAnalysis {
     visibleTo(viewerId: number, frameIndex: number): ReadonlySet<number> | null;
     /** 그 사람이 지나간 자리. 미니맵 동선에 쓴다. 점멸 구간은 끊어서(null) 돌려준다. */
     pathOf(playerId: number, untilFrame: number): readonly ({ x: number; y: number } | null)[];
+    /** 그 프레임의 자리와, 바로 앞 프레임에서 걸어서 이어지는지(점멸·빈 구간이면 false). 없으면 null. */
+    pointAt(playerId: number, frameIndex: number): { x: number; y: number; joined: boolean } | null;
 }
 
 export interface AnalysisInput {
@@ -354,6 +356,12 @@ export function buildReplayAnalysis(input: AnalysisInput): ReplayAnalysis {
             const visible = new Set(unpackVisibleMask(record.masks[slot]!).map((s) => s + 1));
             visible.add(viewerId);
             return visible;
+        },
+        pointAt(playerId, frameIndex) {
+            const sample = sampleAt(frameIndex, playerId);
+            if (!sample) return null;
+            const joined = !flashFrames.get(frameIndex)?.has(playerId) && sampleAt(frameIndex - 1, playerId) !== undefined;
+            return { x: sample.x, y: sample.y, joined };
         },
         pathOf(playerId, untilFrame) {
             const out: ({ x: number; y: number } | null)[] = [];

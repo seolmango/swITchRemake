@@ -124,3 +124,16 @@ describe('replay analysis', () => {
         expect(formatReplayTime(10, null)).toBe('–');
     });
 });
+
+describe('path points', () => {
+    it('agrees with pathOf about where a path breaks', () => {
+        const a = build([
+            { tick: 0, players: [{ id: 1, x: 0, y: 0 }] },
+            { tick: 2, players: [{ id: 1, x: 5, y: 0 }] },
+            { tick: 4, players: [{ id: 1, x: 200, y: 0 }] },
+            { tick: 6, players: [] },
+        ], [{ tick: 3, event: { kind: 'blinked', playerId: 1, fromX: 5, fromY: 0 } }]);
+        expect([0, 1, 2].map((i) => a.pointAt(1, i)!.joined)).toEqual([false, true, false]);
+        expect(a.pointAt(1, 3)).toBeNull();
+    });
+});
