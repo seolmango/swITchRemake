@@ -1,4 +1,4 @@
-import Phaser from 'phaser';
+import type Phaser from 'phaser';
 
 /**
  * Traces a rounded-rect as a subpath without closing/filling. Call between

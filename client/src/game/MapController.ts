@@ -1,4 +1,5 @@
 import type { SceneAccessor } from './internal/SceneAccessor.ts';
+import type { SmokeSchedule } from './internal/smokeSchedule.ts';
 import type { FloorVariant, MapView, RegionInfo, StormRect, TilePhysics } from './types.ts';
 
 /** Obtained via `engine.map` — never constructed directly. */
@@ -22,6 +23,11 @@ export class MapController {
     /** Same as `setTile`, batched — use this when a single tick changes many tiles at once (real storm timelines do). */
     setTiles(changes: readonly { x: number; y: number; physics: TilePhysics }[]): void {
         this.scene.withScene((s) => s.setTiles(changes));
+    }
+
+    /** When each tile is gas (from the map bundle). Drives the smoke lifetime gauges; null hides them. */
+    setSmokeSchedule(schedule: SmokeSchedule | null): void {
+        this.scene.withScene((s) => s.setSmokeSchedule(schedule));
     }
 
     setFloorVariant(variant: FloorVariant): void {
@@ -48,7 +54,7 @@ export class MapController {
         return this.scene.readScene((s) => s.getRegions(), []);
     }
 
-    /** 1 = fully concealing, 0 = fully dissipated (matching bush tiles have no such concept — they're permanent). */
+    /** 0..1 lifetime left, shown on the gauge only. Overrides the schedule for that region. */
     setRegionRemaining(id: string, remaining: number): void {
         this.scene.withScene((s) => s.setRegionRemaining(id, remaining));
     }

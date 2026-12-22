@@ -1,5 +1,9 @@
 import type Phaser from 'phaser';
 
+/** Straight segments per rounded corner. `Graphics.arc` emits ~100 points whatever the size, and Phaser
+ * re-tessellates the path every frame; 24 segments are indistinguishable at play zoom. */
+const CORNER_SEGMENTS = 24;
+
 type Point = readonly [number, number];
 
 /**
@@ -67,7 +71,7 @@ export function traceRegionOutlines(tiles: readonly (readonly [number, number])[
 /** Drops vertices where the loop just passes straight through (incoming/outgoing edge collinear) — a
  * long straight run of unit tile-edges otherwise leaves redundant 0°-turn vertices in the path for no
  * benefit (each is a plain lineTo, not a real corner). Turned out not to be the cause of a stroke
- * rendering bug investigated alongside this (see MapLayer.redrawSmoke's first-cycle-after-clear note),
+ * rendering bug investigated alongside this (see SmokeLayer.drawLine's first-cycle-after-clear note),
  * but it's a legitimate simplification on its own, so it stays. */
 function simplifyCollinear(loop: Point[]): Point[] {
     const n = loop.length;
@@ -123,11 +127,67 @@ export function traceOrthogonalRoundedLoop(g: Phaser.GameObjects.Graphics, pts: 
             const center: Point = [pa[0] + outgoing[0] * radius, pa[1] + outgoing[1] * radius];
             g.lineTo(pa[0], pa[1]);
             const a0 = Math.atan2(pa[1] - center[1], pa[0] - center[0]);
-            const a1 = Math.atan2(pb[1] - center[1], pb[0] - center[0]);
-            g.arc(center[0], center[1], radius, a0, a1, false);
+            // A convex corner of an orthogonal polygon is always a quarter turn from pa to pb.
+            for (let s = 1; s < CORNER_SEGMENTS; s++) {
+                const a = a0 + (Math.PI / 2) * (s / CORNER_SEGMENTS);
+                g.lineTo(center[0] + Math.cos(a) * radius, center[1] + Math.sin(a) * radius);
+            }
+            g.lineTo(pb[0], pb[1]);
         } else {
             g.lineTo(v[0], v[1]);
         }
     }
     g.closePath();
+}
+
+/** Corner direction (from the tile centre), clockwise from top-left, and the arc's start angle. */
+const TILE_CORNERS = [
+    [-1, -1, Math.PI],
+    [1, -1, Math.PI * 1.5],
+    [1, 1, 0],
+    [-1, 1, Math.PI * 0.5],
+] as const;
+
+/**
+ * Fills a set of grid cells with the current fill style, one convex piece per cell. Phaser fills every
+ * path on its own and has no notion of holes, so filling the outline loops painted enclosed cells that
+ * are not in the set.
+ *
+ * `has` describes the whole silhouette (which may be more than `tiles`, e.g. one alpha group of a cloud):
+ * a corner is rounded exactly where the outline loop rounds it — when neither edge neighbour there is
+ * part of the silhouette. Neighbouring pieces therefore share their full edge: no seam, no overlap.
+ */
+export function fillRoundedTiles(
+    g: Phaser.GameObjects.Graphics,
+    tiles: readonly Point[],
+    has: (x: number, y: number) => boolean,
+    tileSize: number,
+    radius: number,
+): void {
+    for (const [x, y] of tiles) {
+        const left = x * tileSize, top = y * tileSize;
+        const round = TILE_CORNERS.map(([dx, dy]) => !has(x + dx, y) && !has(x, y + dy));
+        if (!round.includes(true)) {
+            g.fillRect(left, top, tileSize, tileSize);
+            continue;
+        }
+        g.beginPath();
+        TILE_CORNERS.forEach(([dx, dy, start], corner) => {
+            const px = left + (dx > 0 ? tileSize : 0), py = top + (dy > 0 ? tileSize : 0);
+            const to = corner === 0 ? g.moveTo.bind(g) : g.lineTo.bind(g);
+            if (!round[corner]) {
+                to(px, py);
+                return;
+            }
+            const cx = px - dx * radius, cy = py - dy * radius;
+            for (let s = 0; s <= CORNER_SEGMENTS; s++) {
+                const a = start + (Math.PI / 2) * (s / CORNER_SEGMENTS);
+                const vx = cx + Math.cos(a) * radius, vy = cy + Math.sin(a) * radius;
+                if (s === 0) to(vx, vy);
+                else g.lineTo(vx, vy);
+            }
+        });
+        g.closePath();
+        g.fillPath();
+    }
 }

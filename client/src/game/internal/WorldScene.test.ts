@@ -100,3 +100,56 @@ describe('world snapshot role and respawn camera', () => {
         expect(scene.isCameraFree()).toBe(true);
     });
 });
+
+describe('interpolation clock against the snapshot feed', () => {
+    const HZ = 30, FRAME_MS = 1000 / 60, STEP_PX = 6;
+
+    /** 매 tick 6px씩 걷는 사람 하나를 `speed`배속으로 6초 먹이고, 화면에 그려진 자리의 프레임별 이동량을 잰다. */
+    function run(speed: number, pauseAfterMs = Infinity): number[] {
+        const scene = new WorldScene();
+        const step = (scene as unknown as { updateInterpolatedPositions(ms: number): void })
+            .updateInterpolatedPositions.bind(scene);
+        const moves: number[] = [];
+        let tick = 0, owed = 0, previous: number | null = null;
+        for (let at = 0; at < 6000; at += FRAME_MS) {
+            if (at < pauseAfterMs) owed += FRAME_MS / 1000 * HZ * speed;
+            while (owed >= 1 - 1e-9) {
+                owed -= 1;
+                tick += 1;
+                scene.applySnapshot({ version: 1, full: false, tick, players: [{ ...player(1), x: tick * STEP_PX }] }, HZ * speed);
+            }
+            if (tick === 0) continue;
+            step(FRAME_MS);
+            const x = scene.getPlayerState(1)!.x;
+            if (previous !== null && at > 1000) moves.push(x - previous);
+            previous = x;
+        }
+        return moves;
+    }
+
+    it.each([0.25, 0.5, 1, 2, 4])('never steps backwards or jumps at %sx', (speed) => {
+        const moves = run(speed);
+        expect(Math.min(...moves)).toBeGreaterThanOrEqual(-0.01);
+        // 60Hz 화면 한 장의 정상 이동량은 3px × 배속이다. 한 tick(6px)의 반올림까지 본다.
+        expect(Math.max(...moves)).toBeLessThanOrEqual(Math.max(STEP_PX, 3 * speed * 1.2));
+    });
+
+    it('holds still when the feed stops', () => {
+        const moves = run(1, 2000).slice(-200);
+        expect(Math.max(...moves.map(Math.abs))).toBe(0);
+    });
+
+    it('keeps the same 1x pace as live play and does not jump when the playback rate changes', () => {
+        expect(run(1).every((move) => Math.abs(move - 3) < 0.2)).toBe(true);
+        const scene = new WorldScene();
+        const step = (scene as unknown as { updateInterpolatedPositions(ms: number): void })
+            .updateInterpolatedPositions.bind(scene);
+        for (let tick = 1; tick <= 5; tick++) {
+            scene.applySnapshot({ version: 1, full: false, tick, players: [{ ...player(1), x: tick * STEP_PX }] }, HZ);
+            step(1000 / HZ);
+        }
+        const before = scene.getPlayerState(1)!.x;
+        scene.applySnapshot({ version: 1, full: false, tick: 6, players: [{ ...player(1), x: 6 * STEP_PX }] }, HZ * 4);
+        expect(scene.getPlayerState(1)!.x).toBe(before);
+    });
+});
